@@ -1,0 +1,11 @@
+*.exe
+*.pdb
+*.dll
+*.so*
+
+# The keys of the tests, which testdata/make.sh makes.
+testdata/id_*
+testdata/host_*
+testdata/known_hosts
+testdata/fingerprints
+testdata/authorized_keys

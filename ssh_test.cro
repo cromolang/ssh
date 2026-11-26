@@ -1,0 +1,499 @@
+// The tests of the package: cromo test ssh.cro, in this folder, after sh testdata/make.sh,
+// which makes the keys of the tests with ssh-keygen: what OpenSSH writes is what is read.
+// The keys are not in the repository.
+//
+// The tests whose name starts with 'server' talk to a server of SSH, and pass without
+// doing anything when there is none: CROMO_TEST_SSH=host:port:user names one that
+// takes the keys of testdata/authorized_keys, as the one of testdata/server.sh.
+// CROMO_TEST_SSH_REKEYS=1 says that the server asks for new keys every few hundred KB.
+import std.crypto
+import std.fs
+import std.os
+
+string data(string name) {
+    if (!fs.exists("testdata/fingerprints")) {
+        panic("the keys of the tests are not there: sh testdata/make.sh makes them, with ssh-keygen")
+    }
+    ret fs.readText("testdata/" + name)
+}
+
+string failure(func() body) {
+    try {
+        body()
+    } catch (Exception e) {
+        ret e.message()
+    }
+    ret ""
+}
+
+[[test]]
+void messages() {
+    Writer w
+    w.byte(7)
+    w.flag(true)
+    w.number(0x01020304)
+    w.long(0x0102030405060708)
+    w.str("ciao")
+    w.mpint(crypto.fromHex("0000ff01"))
+    w.mpint(crypto.fromHex("7f"))
+    w.mpint(list<u8>())
+    assert(crypto.hex(w.bytes) == "0701010203040102030405060708000000046369616f0000000300ff01000000017f00000000")
+    Reader r = Reader(w.bytes.copy())
+    assert(r.byte() == 7)
+    assert(r.flag())
+    assert(r.number() == 0x01020304)
+    assert(r.long() == 0x0102030405060708)
+    assert(r.str() == "ciao")
+    assert(crypto.hex(r.mpint()) == "ff01")
+    assert(crypto.hex(r.mpint()) == "7f")
+    assert(r.mpint().len() == 0)
+    assert(r.done())
+    assert(failure([ref r]() {
+        r.number()
+    }) == "the server sent a message of SSH that ends before its fields")
+}
+
+[[test]]
+void counters() {
+    assert(crypto.hex(counterAfter(crypto.fromHex("00000000000000000000000000fffffe"), 3)) == "00000000000000000000000001000001")
+    assert(crypto.hex(counterAfter(crypto.fromHex("ffffffffffffffffffffffffffffffff"), 1)) == "00000000000000000000000000000000")
+    assert(crypto.hex(nextIv(crypto.fromHex("aabbccdd00000000000000ff"))) == "aabbccdd0000000000000100")
+    assert(crypto.hex(padded(crypto.fromHex("0102"), 4)) == "00000102")
+}
+
+[[test]]
+void publicKeys() {
+    for (string line in data("fingerprints").trim().split("\n")) {
+        list<string> words = line.trim().split(" ")
+        PublicKey key = parsePublicKey(data(words[0] + ".pub"))
+        assert(key.fingerprint() == words[1])
+        assert(data(words[0] + ".pub").startsWith(key.text()))
+    }
+    assert(failure([]() {
+        parsePublicKey("ssh-ed25519")
+    }) == "the line is not a public key of SSH: it has no kind and no key")
+    assert(failure([]() {
+        parsePublicKey("ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIEFUx15bfY7smjzaSj5hgYWRclmg")
+    }) == "the line is not a public key of SSH: it says ssh-rsa and its key is ssh-ed25519")
+}
+
+// A key signs, and its public key says that the signature is its own.
+void signs(string name, string passphrase, string algorithm) {
+    Key key = parseKey(data(name), passphrase)
+    PublicKey open = parsePublicKey(data(name + ".pub"))
+    assert(key.publicKey().blob == open.blob)
+    list<u8> message = "what is signed".bytes()
+    list<u8> signature = signWith(key, algorithm, message)
+    assert(verifySignature(open, algorithm, signature, message))
+    assert(!verifySignature(open, algorithm, signature, "what is not signed".bytes()))
+    signature[signature.len() - 3] ^= 1
+    assert(!verifySignature(open, algorithm, signature, message))
+}
+
+[[test]]
+void privateKeys() {
+    signs("id_ed25519", "", "ssh-ed25519")
+    signs("id_rsa", "", "rsa-sha2-512")
+    signs("id_rsa", "", "rsa-sha2-256")
+    signs("id_ecdsa256", "", "ecdsa-sha2-nistp256")
+    signs("id_ecdsa384", "", "ecdsa-sha2-nistp384")
+    signs("id_ecdsa521", "", "ecdsa-sha2-nistp521")
+    assert(parseKey(data("id_ed25519"), "").comment == "test ed25519")
+}
+
+[[test]]
+void passphrases() {
+    signs("id_ed25519_secret", "secret", "ssh-ed25519")  // bcrypt and AES in CTR mode
+    signs("id_rsa_secret", "secret", "rsa-sha2-512")     // bcrypt and AES-GCM
+    assert(failure([]() {
+        parseKey(data("id_ed25519_secret"), "wrong")
+    }) == "the passphrase of the private key is wrong")
+    assert(failure([]() {
+        parseKey(data("id_rsa_secret"), "wrong")
+    }) == "the passphrase of the private key is wrong")
+    assert(failure([]() {
+        parseKey(data("id_ed25519_secret"), "")
+    }) == "the private key has a passphrase")
+    assert(failure([]() {
+        parseKey(data("id_rsa_pem"), "")
+    }) == "the private key is in the old format of PEM: ssh-keygen -p -f file writes it in the one of OpenSSH")
+    assert(failure([]() {
+        parseKey("hello", "")
+    }) == "the text is not a private key of OpenSSH")
+    assert(failure([]() {
+        parseKey("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n", "")
+    }) == "the text is not a private key of OpenSSH: it is damaged")
+    assert(failure([]() {
+        readKey("testdata/none", "")
+    }).startsWith("cannot read the private key testdata/none: "))
+}
+
+[[test]]
+void patterns() {
+    assert(wildcard("*.example.org", "www.example.org"))
+    assert(!wildcard("*.example.org", "example.org"))
+    assert(wildcard("host?", "host1"))
+    assert(!wildcard("host?", "host"))
+    assert(wildcard("*", ""))
+    assert(wildcard("a*b*c", "a--b--b--c"))
+    assert(!wildcard("a*b*c", "a--b--b--d"))
+    assert(namesMatch("*.example.org,!bad.example.org", "www.example.org"))
+    assert(!namesMatch("*.example.org,!bad.example.org", "bad.example.org"))
+    assert(hostName("Example.COM", 22) == "example.com")
+    assert(hostName("example.com", 2222) == "[example.com]:2222")
+}
+
+[[test]]
+void knownHosts() {
+    list<HostLine> lines = readHosts("testdata/known_hosts")
+    assert(lines.len() == 4)
+    PublicKey ed = parsePublicKey(data("host_ed25519.pub"))
+    PublicKey rsa = parsePublicKey(data("host_rsa.pub"))
+    PublicKey ecdsa = parsePublicKey(data("host_ecdsa.pub"))
+    assert(lookup(lines, "example.com", ed) == HostState.Known)
+    assert(lookup(lines, "www.example.org", ed) == HostState.Known)
+    assert(lookup(lines, "example.net", ed) == HostState.Unknown)
+    assert(lookup(lines, "example.com", rsa) == HostState.Unknown)  // another kind of key: not known, not changed
+    assert(lookup(lines, "example.com", parsePublicKey(data("id_ed25519.pub"))) == HostState.Changed)
+    assert(lookup(lines, hostName("other.example.com", 2222), rsa) == HostState.Known)
+    assert(lookup(lines, "other.example.com", rsa) == HostState.Unknown)
+    assert(lookup(lines, "hidden.example.com", ecdsa) == HostState.Known)  // a name hidden by its HMAC
+    assert(lookup(lines, "example.com", parsePublicKey(data("id_ecdsa256.pub"))) == HostState.Revoked)
+    assert(knownKinds(lines, "example.com") == ["ssh-ed25519"])
+    assert(knownKinds(lines, "nobody.example.net").len() == 0)
+    assert(readHosts("testdata/no_such_file").len() == 0)
+}
+
+// ---- With a server ----
+
+bool noServer() {
+    ret !os.hasEnv("CROMO_TEST_SSH")
+}
+
+// The server of the tests.
+void server(ref string host, ref i32 port, ref string user) {
+    list<string> parts = os.env("CROMO_TEST_SSH").split(":")
+    host = parts[0]
+    port = i32(i64(parts[1]))
+    user = parts[2]
+}
+
+// A client logged in to the server of the tests, which is trusted without a file.
+Client login(string key, string passphrase) {
+    string host
+    i32 port
+    string user
+    server(ref host, ref port, ref user)
+    Options options
+    options.hosts = Hosts.Any
+    options.timeout = 20000
+    Client c = connectWith(host, port, options)
+    c.loginKey(user, readKey("testdata/" + key, passphrase))
+    ret c
+}
+
+[[test]]
+void serverCommands() {
+    if (noServer()) {
+        ret
+    }
+    Client c = login("id_ed25519", "")
+    Result r = c.run("echo hello; echo wrong >&2; exit 3")
+    assert(r.text() == "hello\n")
+    assert(r.errorText() == "wrong\n")
+    assert(r.status == 3)
+    assert(format("{}", c.run("printf '%s' one")) == "one")
+    assert(c.runWith("tr a-z A-Z", "shout".bytes()).text() == "SHOUT")
+    assert(c.run("kill -9 $$").signal == "KILL")
+    assert(c.run("true").status == 0)
+    // More output than a window of the channel.
+    Result big = c.run("head -c 5000000 /dev/zero | tr '\\0' 'x'")
+    assert(big.output.len() == 5000000)
+    assert(big.output[4999999] == 'x')
+    // A server that asks for new keys often, as the one of 'RekeyLimit 256K': they were made.
+    if (os.hasEnv("CROMO_TEST_SSH_REKEYS")) {
+        assert(c.exchangeCount > 10)
+    }
+}
+
+[[test]]
+void serverKeys() {
+    if (noServer()) {
+        ret
+    }
+    for (string key in ["id_rsa", "id_ecdsa256", "id_ecdsa384", "id_ecdsa521"]) {
+        Client c = login(key, "")
+        assert(c.run("echo ok").text() == "ok\n")
+    }
+    Client secret = login("id_ed25519_secret", "secret")
+    assert(secret.run("echo ok").text() == "ok\n")
+}
+
+[[test]]
+void serverSessions() {
+    if (noServer()) {
+        ret
+    }
+    Client c = login("id_ed25519", "")
+    Session cat = c.start("cat")
+    Session other = c.start("echo second")  // two sessions at once
+    c.sendText(cat, "one\n")
+    assert(string(c.receive(cat)) == "one\n")
+    c.sendText(cat, "two\n")
+    assert(string(c.receive(cat)) == "two\n")
+    c.closeInput(cat)
+    assert(c.receive(cat).len() == 0)
+    assert(c.finish(cat) == 0)
+    assert(string(c.receive(other)) == "second\n")
+    assert(c.finish(other) == 0)
+    assert(failure([ref c, cat]() {
+        c.sendText(cat, "late")
+    }) == "the session of SSH is finished, or is not of this client")
+
+    Session shell = c.shell("xterm", 80, 24)
+    c.sendText(shell, "echo in-the-$((1+1))-shell; exit\n")
+    string seen
+    for (true) {
+        list<u8> more = c.receive(shell)
+        if (more.len() == 0) {
+            break
+        }
+        seen += textOf(more)
+    }
+    assert(seen.contains("in-the-2-shell"))
+    c.finish(shell)
+}
+
+[[test]]
+void serverFiles() {
+    if (noServer()) {
+        ret
+    }
+    Client c = login("id_ed25519", "")
+    string folder = c.run("mktemp -d").text().trim()
+    assert(c.isFolder(folder))
+    assert(c.realPath(folder + "/../" + lastName(folder)) == folder)
+    assert(c.listFolder(folder).len() == 0)
+
+    c.writeText(folder + "/b.txt", "second")
+    c.writeText(folder + "/a.txt", "first")
+    c.createFolder(folder + "/sub")
+    list<Entry> entries = c.listFolder(folder)
+    assert(entries.len() == 3)
+    assert(entries[0].name == "a.txt" && entries[0].size == 5 && !entries[0].isFolder)
+    assert(entries[1].name == "b.txt")
+    assert(entries[2].name == "sub" && entries[2].isFolder)
+    assert(c.readText(folder + "/a.txt") == "first")
+    assert(c.run("cat " + folder + "/b.txt").text() == "second")
+    assert(c.info(folder + "/a.txt").modified > 1700000000)
+
+    c.setPermissions(folder + "/a.txt", 0x180)  // rw-------
+    assert(c.info(folder + "/a.txt").permissions & 0x1FF == 0x180)
+    c.createLink("a.txt", folder + "/link")
+    assert(c.readLink(folder + "/link") == "a.txt")
+    assert(c.linkInfo(folder + "/link").isLink)
+    assert(!c.info(folder + "/link").isLink)
+    c.rename(folder + "/b.txt", folder + "/a.txt")  // it replaces, as mv
+    assert(c.readText(folder + "/a.txt") == "second")
+    assert(!c.exists(folder + "/b.txt"))
+
+    // A file in pieces, at positions.
+    RemoteFile file = c.openFile(folder + "/pieces", fs.Mode.Create)
+    c.writeAt(file, 0, "0123456789".bytes())
+    c.writeAt(file, 4, "xx".bytes())
+    assert(string(c.readAt(file, 2, 5)) == "23xx6")
+    assert(c.readAt(file, 8, 100).len() == 2)
+    assert(c.readAt(file, 50, 10).len() == 0)
+    c.closeFile(file)
+
+    // A file larger than a batch of requests, there and back.
+    list<u8> large
+    for (i64 i = 0; i < 1500000; i++) {
+        large.add(u8(i * 7 % 251))
+    }
+    string local = fs.joinPath(fs.tempFolder(), format("cromo-ssh-{}.bin", os.processId()))
+    fs.writeBytes(local, large)
+    c.upload(local, folder + "/large")
+    assert(c.info(folder + "/large").size == 1500000)
+    assert(c.run("sha256sum " + folder + "/large").text().startsWith(crypto.hex(crypto.sha256(large))))
+    assert(c.readBytes(folder + "/large") == large)
+    c.download(folder + "/large", local + ".back")
+    assert(fs.readBytes(local + ".back") == large)
+    fs.remove(local)
+    fs.remove(local + ".back")
+    c.writeBytes(folder + "/empty", list<u8>())
+    assert(c.readBytes(folder + "/empty").len() == 0)
+
+    assert(failure([ref c, ref folder]() {
+        c.readText(folder + "/nothing")
+    }).startsWith(format("cannot open {}/nothing on ", folder)))
+    assert(failure([ref c, ref folder]() {
+        c.remove(folder + "/sub/none")
+    }).contains("No such file"))
+    for (string name in ["a.txt", "link", "pieces", "large", "empty", "sub"]) {
+        c.remove(folder + "/" + name)
+    }
+    c.remove(folder)
+    assert(!c.exists(folder))
+    // The commands and the files share the connection.
+    assert(c.run("echo still here").text() == "still here\n")
+}
+
+// What connecting with these options says when it fails, or "".
+string refusal(string host, i32 port, Options options) {
+    try {
+        Client c = connectWith(host, port, options)
+    } catch (Exception e) {
+        ret e.message()
+    }
+    ret ""
+}
+
+[[test]]
+void serverHosts() {
+    if (noServer()) {
+        ret
+    }
+    string host
+    i32 port
+    string user
+    server(ref host, ref port, ref user)
+    string file = fs.joinPath(fs.tempFolder(), format("cromo-ssh-hosts-{}", os.processId()))
+    Options options
+    options.knownHosts = file
+    options.timeout = 20000
+    assert(refusal(host, port, options).contains(" is not known: its key, ssh-ed25519 SHA256:"))
+    options.hosts = Hosts.AddNew
+    assert(refusal(host, port, options) == "")
+    options.hosts = Hosts.Known
+    Client known = connectWith(host, port, options)  // known now
+    string fingerprint = known.hostKey().fingerprint()
+    assert(known.hostKey().kind == "ssh-ed25519")
+    known.loginKey(user, readKey("testdata/id_ed25519", ""))
+    assert(known.run("echo ok").status == 0)
+    known.close()
+    // The file knows another key of the server, of RSA: that is the one asked for.
+    fs.writeText(file, hostName(host, port) + " " + parsePublicKey(data("host_rsa.pub")).text() + "\n")
+    Client other = connectWith(host, port, options)
+    assert(other.hostKey().kind == "ssh-rsa")
+    other.close()
+    fs.writeText(file, hostName(host, port) + " " + parsePublicKey(data("id_ed25519.pub")).text() + "\n")
+    assert(refusal(host, port, options).contains("has changed"))
+    fs.remove(file)
+
+    Options pinned
+    pinned.fingerprint = fingerprint
+    assert(refusal(host, port, pinned) == "")
+    pinned.fingerprint = "SHA256:other"
+    assert(refusal(host, port, pinned).contains("and not the one expected, SHA256:other"))
+
+    Options any
+    any.hosts = Hosts.Any
+    Client c = connectWith(host, port, any)
+    assert(failure([ref c]() {
+        c.run("true")
+    }).startsWith("no user is logged in to "))
+    assert(failure([ref c, ref user]() {
+        c.loginKey(user, readKey("testdata/host_ed25519", ""))  // a key that the server does not have
+    }).contains("the server refused the key SHA256:"))
+    assert(failure([ref c, ref user]() {
+        c.loginPassword(user, "wrong")
+    }).contains("the server refused the password, and takes publickey"))
+    // The same connection takes the right key after the wrong ones.
+    c.loginKey(user, readKey("testdata/id_ed25519", ""))
+    assert(c.run("echo in").text() == "in\n")
+    assert(failure([ref c, ref user]() {
+        c.loginKey(user, readKey("testdata/id_ed25519", ""))
+    }).startsWith("the login to "))
+}
+
+// Each cipher and each HMAC, one at a time: a command, and a file there and back.
+[[test]]
+void serverCiphers() {
+    if (noServer()) {
+        ret
+    }
+    string host
+    i32 port
+    string user
+    server(ref host, ref port, ref user)
+    list<u8> large
+    for (i64 i = 0; i < 300000; i++) {
+        large.add(u8(i * 13 % 253))
+    }
+    list<string> ciphers = ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com", "aes256-ctr",
+        "aes192-ctr", "aes128-ctr"]
+    list<string> macs = ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512"]
+    i64 tried = 0
+    for (string cipher in ciphers) {
+        for (string mac in macs) {
+            if (!cipher.endsWith("-ctr") && mac != macs[0]) {
+                continue  // these ciphers have no HMAC
+            }
+            Options options
+            options.hosts = Hosts.Any
+            options.timeout = 20000
+            options.ciphers = cipher
+            options.macs = mac
+            Client c = connectWith(host, port, options)
+            c.loginKey(user, readKey("testdata/id_ed25519", ""))
+            assert(c.run("echo " + cipher).text() == cipher + "\n")
+            string path = format("/tmp/cromo-ssh-cipher-{}-{}", os.processId(), tried)
+            c.writeBytes(path, large)
+            assert(c.readBytes(path) == large)
+            c.remove(path)
+            tried++
+        }
+    }
+    assert(tried == 15)
+}
+
+// The login with a password, with a server that checks one: the one of
+// testdata/password_server.py, named by CROMO_TEST_SSH_PASSWORD=host:port. It is a
+// server of Paramiko, another program than OpenSSH.
+[[test]]
+void serverPasswords() {
+    if (!os.hasEnv("CROMO_TEST_SSH_PASSWORD")) {
+        ret
+    }
+    list<string> parts = os.env("CROMO_TEST_SSH_PASSWORD").split(":")
+    string host = parts[0]
+    i32 port = i32(i64(parts[1]))
+    Options options
+    options.hosts = Hosts.Any
+    options.timeout = 20000
+    Client c = connectWith(host, port, options)
+    assert(c.hostKey().kind == "ssh-rsa")
+    assert(failure([ref c]() {
+        c.loginPassword("anna", "wrong")
+    }).contains("the server refused the password, and takes password,keyboard-interactive"))
+    c.loginPassword("anna", "secret")
+    assert(c.run("ciao").text() == "you said: ciao\n")
+    c.close()
+    // A server that asks the password with a question.
+    Client asked = connectWith(host, port, options)
+    asked.loginPassword("ask", "secret")
+    assert(asked.run("again").text() == "you said: again\n")
+    asked.close()
+    Client refused = connectWith(host, port, options)
+    assert(failure([ref refused]() {
+        refused.loginPassword("ask", "wrong")
+    }).contains("the server refused the password"))
+}
+
+// The strict exchange of keys, which OpenSSH has from 9.6: CROMO_TEST_SSH_STRICT=host:port
+// names a server that has it, as github.com:22. No user logs in.
+[[test]]
+void serverStrict() {
+    if (!os.hasEnv("CROMO_TEST_SSH_STRICT")) {
+        ret
+    }
+    list<string> parts = os.env("CROMO_TEST_SSH_STRICT").split(":")
+    Options options
+    options.hosts = Hosts.Any
+    options.timeout = 20000
+    Client c = connectWith(parts[0], i32(i64(parts[1])), options)
+    assert(c.strict)
+    assert(c.sending.sequence == 0 && c.receiving.sequence == 0)
+    println("{} {} {}", c.serverVersion, c.hostKey().kind, c.hostKey().fingerprint())
+}

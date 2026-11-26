@@ -1,0 +1,2756 @@
+// A client of SSH and of SFTP for Cromo: a 'Client' is a connection to a server, on
+// which a program runs commands, opens a shell and works with the files of the
+// server. The package is written in Cromo, on std.net and std.crypto, and needs
+// nothing else: no library of C and no program 'ssh'.
+//
+// '''
+// import ssh
+//
+// ssh.Client server = ssh.connect("example.com", 22)
+// server.loginKey("anna", ssh.readKey("C:/Users/anna/.ssh/id_ed25519", ""))
+// ssh.Result r = server.run("uname -a")
+// println("{}", r)                              // what the command wrote
+// server.upload("report.pdf", "/home/anna/report.pdf")
+// for (ssh.Entry e in server.listFolder("/var/log")) {
+//     println("{} {}", e.name, e.size)
+// }
+// '''
+//
+// 'connect' checks the key of the server against the file 'known_hosts' of the user,
+// as the program 'ssh' does: a server that is not there, or whose key has changed, is
+// an exception. 'connectWith' takes the 'Options' that change it.
+//
+// What goes wrong is an 'Error' with its reason: a server that cannot be reached, a
+// login refused, a file that is not there. A client is for one thread at a time: each
+// thread that talks to the server has its own.
+import std.crypto
+import std.fs
+import std.net
+import std.os
+
+// ---- The messages of SSH: numbers big-endian, and blocks of bytes with their length ----
+
+// What is written in a message.
+struct Writer {
+    list<u8> bytes
+
+    void byte(u8 value) {
+        bytes.add(value)
+    }
+
+    void flag(bool value) {
+        bytes.add(value ? 1 : 0)
+    }
+
+    void number(u32 value) {
+        bytes.add(u8(value >> 24))
+        bytes.add(u8(value >> 16 & 0xFF))
+        bytes.add(u8(value >> 8 & 0xFF))
+        bytes.add(u8(value & 0xFF))
+    }
+
+    void long(u64 value) {
+        number(u32(value >> 32))
+        number(u32(value & 0xFFFFFFFF))
+    }
+
+    // Bytes as they are.
+    void plain(list<u8> data) {
+        for (u8 b in data) {
+            bytes.add(b)
+        }
+    }
+
+    // Bytes with their length in front: a 'string' of SSH.
+    void block(list<u8> data) {
+        number(u32(data.len()))
+        plain(data)
+    }
+
+    void str(string value) {
+        number(u32(value.len()))
+        for (i64 i = 0; i < value.len(); i++) {
+            bytes.add(value[i])
+        }
+    }
+
+    // A positive number of many bytes, big-endian: without the zeros in front, and
+    // with one when its first bit is set, since an 'mpint' has a sign.
+    void mpint(list<u8> magnitude) {
+        i64 start = 0
+        for (start < magnitude.len() && magnitude[start] == 0) {
+            start++
+        }
+        bool high = start < magnitude.len() && magnitude[start] >= 0x80
+        number(u32(magnitude.len() - start + (high ? 1 : 0)))
+        if (high) {
+            bytes.add(0)
+        }
+        for (i64 i = start; i < magnitude.len(); i++) {
+            bytes.add(magnitude[i])
+        }
+    }
+}
+
+// What is read from a message: a message shorter than what it says is an exception.
+struct Reader {
+    list<u8> bytes
+    i64 at
+
+    Reader(move list<u8> data) {
+        bytes = move data
+    }
+
+    void need(i64 count) const {
+        if (count < 0 || bytes.len() - at < count) {
+            throw Error("the server sent a message of SSH that ends before its fields")
+        }
+    }
+
+    bool done() const {
+        ret at >= bytes.len()
+    }
+
+    u8 byte() {
+        need(1)
+        at++
+        ret bytes[at - 1]
+    }
+
+    bool flag() {
+        ret byte() != 0
+    }
+
+    u32 number() {
+        need(4)
+        u32 value = u32(bytes[at]) << 24 | u32(bytes[at + 1]) << 16 | u32(bytes[at + 2]) << 8 | u32(bytes[at + 3])
+        at += 4
+        ret value
+    }
+
+    u64 long() {
+        u64 high = u64(number())
+        ret high << 32 | u64(number())
+    }
+
+    list<u8> take(i64 count) {
+        need(count)
+        list<u8> part = slice(bytes, at, at + count)
+        at += count
+        ret part
+    }
+
+    list<u8> block() {
+        i64 size = i64(number())
+        ret take(size)
+    }
+
+    // A text of the server: what is not UTF-8 in it becomes '?'.
+    string str() {
+        ret textOf(block())
+    }
+
+    // A positive number of many bytes, without the zeros in front.
+    list<u8> mpint() {
+        list<u8> value = block()
+        i64 start = 0
+        for (start < value.len() && value[start] == 0) {
+            start++
+        }
+        ret slice(value, start, value.len())
+    }
+
+    // What is left.
+    list<u8> rest() {
+        ret take(bytes.len() - at)
+    }
+}
+
+list<u8> slice(list<u8> data, i64 from, i64 to) {
+    list<u8> part
+    part.reserve(to - from)
+    for (i64 i = from; i < to; i++) {
+        part.add(data[i])
+    }
+    ret part
+}
+
+void append(ref list<u8> all, list<u8> more) {
+    for (u8 b in more) {
+        all.add(b)
+    }
+}
+
+// The bytes as a text; those that are not of UTF-8 are '?'.
+string textOf(list<u8> data) {
+    try {
+        ret string(data)
+    } catch (Exception e) {
+        list<u8> plain
+        for (u8 b in data) {
+            plain.add(b < 0x80 ? b : '?')
+        }
+        ret string(plain)
+    }
+}
+
+// Whether two lists of bytes are the same, in a time that does not say where they differ.
+bool same(list<u8> a, list<u8> b) {
+    if (a.len() != b.len()) {
+        ret false
+    }
+    u8 different = 0
+    for (i64 i = 0; i < a.len(); i++) {
+        different |= a[i] ^ b[i]
+    }
+    ret different == 0
+}
+
+// A number as wide as `size` bytes, with zeros in front: for the signatures of ECDSA
+// and of RSA, which SSH sends without them.
+list<u8> padded(list<u8> value, i64 size) {
+    if (value.len() >= size) {
+        ret slice(value, value.len() - size, value.len())
+    }
+    list<u8> wide
+    for (i64 i = value.len(); i < size; i++) {
+        wide.add(0)
+    }
+    append(ref wide, value)
+    ret wide
+}
+
+// ---- Blowfish and bcrypt_pbkdf, which protects a private key that has a passphrase ----
+
+// The state of Blowfish: its 18 keys and its four tables of 256 numbers.
+struct Blowfish {
+    u32[18] p
+    u32[1024] s
+
+    void start() {
+        for (i64 i = 0; i < 18; i++) {
+            p[i] = blowfishP[i]
+        }
+        for (i64 i = 0; i < 1024; i++) {
+            s[i] = blowfishS[i]
+        }
+    }
+
+    u32 mix(u32 x) const {
+        u32 sum = wrapAdd(s[i64(x >> 24)], s[256 + i64(x >> 16 & 0xFF)])
+        ret wrapAdd(sum ^ s[512 + i64(x >> 8 & 0xFF)], s[768 + i64(x & 0xFF)])
+    }
+
+    void encipher(ref u32 left, ref u32 right) const {
+        u32 l = left ^ p[0]
+        u32 r = right
+        for (i64 i = 1; i <= 16; i += 2) {
+            r ^= mix(l) ^ p[i]
+            l ^= mix(r) ^ p[i + 1]
+        }
+        left = r ^ p[17]
+        right = l
+    }
+
+    // Mixes a key in the state, and the data too when there are some.
+    void expand(list<u8> data, list<u8> key) {
+        i64 j = 0
+        for (i64 i = 0; i < 18; i++) {
+            p[i] ^= streamWord(key, ref j)
+        }
+        j = 0
+        u32 l = 0
+        u32 r = 0
+        for (i64 i = 0; i < 18; i += 2) {
+            if (data.len() > 0) {
+                l ^= streamWord(data, ref j)
+                r ^= streamWord(data, ref j)
+            }
+            encipher(ref l, ref r)
+            p[i] = l
+            p[i + 1] = r
+        }
+        for (i64 i = 0; i < 1024; i += 2) {
+            if (data.len() > 0) {
+                l ^= streamWord(data, ref j)
+                r ^= streamWord(data, ref j)
+            }
+            encipher(ref l, ref r)
+            s[i] = l
+            s[i + 1] = r
+        }
+    }
+}
+
+// The next four bytes of the data, which start again when they end.
+u32 streamWord(list<u8> data, ref i64 j) {
+    u32 word = 0
+    for (i64 i = 0; i < 4; i++) {
+        if (j >= data.len()) {
+            j = 0
+        }
+        word = word << 8 | u32(data[j])
+        j++
+    }
+    ret word
+}
+
+// The hash of bcrypt_pbkdf: 32 bytes from two hashes of 64.
+list<u8> bcryptHash(list<u8> pass, list<u8> salt) {
+    Blowfish state
+    state.start()
+    state.expand(salt, pass)
+    list<u8> none
+    for (i64 i = 0; i < 64; i++) {
+        state.expand(none, salt)
+        state.expand(none, pass)
+    }
+    list<u8> magic = "OxychromaticBlowfishSwatDynamite".bytes()
+    u32[8] words
+    i64 j = 0
+    for (i64 i = 0; i < 8; i++) {
+        words[i] = streamWord(magic, ref j)
+    }
+    for (i64 i = 0; i < 64; i++) {
+        for (i64 k = 0; k < 8; k += 2) {
+            u32 l = words[k]
+            u32 r = words[k + 1]
+            state.encipher(ref l, ref r)
+            words[k] = l
+            words[k + 1] = r
+        }
+    }
+    list<u8> out
+    for (i64 i = 0; i < 8; i++) {
+        out.add(u8(words[i] & 0xFF))
+        out.add(u8(words[i] >> 8 & 0xFF))
+        out.add(u8(words[i] >> 16 & 0xFF))
+        out.add(u8(words[i] >> 24))
+    }
+    ret out
+}
+
+// `size` bytes of key from a passphrase and a salt, as OpenSSH makes them for the
+// private keys (bcrypt_pbkdf of OpenBSD): slow on purpose, `rounds` times.
+list<u8> bcryptPbkdf(list<u8> pass, list<u8> salt, i64 size, i64 rounds) {
+    i64 stride = (size + 31) / 32
+    i64 amount = (size + stride - 1) / stride
+    list<u8> passHash = crypto.sha512(pass)
+    list<u8> key
+    for (i64 i = 0; i < size; i++) {
+        key.add(0)
+    }
+    i64 left = size
+    for (u32 count = 1; left > 0; count++) {
+        Writer salted
+        salted.plain(salt)
+        salted.number(count)
+        list<u8> saltHash = crypto.sha512(salted.bytes)
+        list<u8> round = bcryptHash(passHash, saltHash)
+        list<u8> out = round.copy()
+        for (i64 i = 1; i < rounds; i++) {
+            saltHash = crypto.sha512(round)
+            round = bcryptHash(passHash, saltHash)
+            for (i64 k = 0; k < 32; k++) {
+                out[k] ^= round[k]
+            }
+        }
+        if (amount > left) {
+            amount = left
+        }
+        i64 done = 0
+        for (done < amount) {
+            i64 place = done * stride + i64(count - 1)
+            if (place >= size) {
+                break
+            }
+            key[place] = out[done]
+            done++
+        }
+        left -= done
+    }
+    ret key
+}
+
+// ---- Keys ----
+
+// A public key, of a server or of a user.
+public struct PublicKey {
+    public string kind    // "ssh-ed25519", "ssh-rsa", or "ecdsa-sha2-nistp256" and its sisters
+    public list<u8> blob  // the key as SSH sends it
+
+    // The fingerprint that 'ssh' and 'ssh-keygen -l' show: "SHA256:" and the hash of
+    // the key in base64.
+    public string fingerprint() const {
+        string encoded = crypto.base64(crypto.sha256(blob))
+        i64 end = encoded.len()
+        for (end > 0 && encoded[end - 1] == '=') {
+            end--
+        }
+        ret "SHA256:" + encoded.slice(0, end)
+    }
+
+    // The key as a line of 'authorized_keys' and of 'known_hosts' has it: its kind and
+    // its bytes in base64.
+    public string text() const {
+        ret kind + " " + crypto.base64(blob)
+    }
+}
+
+// The public key of a line as "ssh-ed25519 AAAA... comment", of a file '.pub' or of
+// 'authorized_keys'. An exception when the line is not a key.
+public PublicKey parsePublicKey(string line) {
+    list<string> words = line.trim().split(" ")
+    if (words.len() < 2) {
+        throw Error("the line is not a public key of SSH: it has no kind and no key")
+    }
+    PublicKey key
+    try {
+        key.blob = crypto.fromBase64(words[1])
+        Reader r = Reader(key.blob.copy())
+        key.kind = r.str()
+    } catch (Exception e) {
+        throw Error("the line is not a public key of SSH: its key is not valid")
+    }
+    if (key.kind != words[0]) {
+        throw Error(format("the line is not a public key of SSH: it says {} and its key is {}", words[0], key.kind))
+    }
+    ret key
+}
+
+// The curve of a key of ECDSA, from the end of its name.
+bool curveOf(string kind, ref crypto.Curve curve, ref crypto.Hash hash, ref i64 size) {
+    if (kind == "ecdsa-sha2-nistp256") {
+        curve = crypto.Curve.P256
+        hash = crypto.Hash.Sha256
+        size = 32
+        ret true
+    }
+    if (kind == "ecdsa-sha2-nistp384") {
+        curve = crypto.Curve.P384
+        hash = crypto.Hash.Sha384
+        size = 48
+        ret true
+    }
+    if (kind == "ecdsa-sha2-nistp521") {
+        curve = crypto.Curve.P521
+        hash = crypto.Hash.Sha512
+        size = 66
+        ret true
+    }
+    ret false
+}
+
+// Whether a signature of SSH, with the name of its algorithm in front, is that of
+// the data, made with the private key of the public one. Never an exception.
+bool verifySignature(PublicKey key, string algorithm, list<u8> signature, list<u8> data) {
+    try {
+        Reader k = Reader(key.blob.copy())
+        string kind = k.str()
+        Reader s = Reader(signature.copy())
+        string name = s.str()
+        list<u8> value = s.block()
+        if (name != algorithm || kind != key.kind) {
+            ret false
+        }
+        if (kind == "ssh-ed25519") {
+            ret algorithm == kind && crypto.ed25519Verify(k.block(), data, value)
+        }
+        if (kind == "ssh-rsa") {
+            crypto.RsaKey rsa
+            rsa.e = k.mpint()
+            rsa.n = k.mpint()
+            if (rsa.n.len() < 128) {  // less than 1024 bits
+                ret false
+            }
+            if (algorithm == "rsa-sha2-512") {
+                ret crypto.rsaVerify(crypto.Hash.Sha512, rsa, data, padded(value, rsa.n.len()))
+            }
+            if (algorithm == "rsa-sha2-256") {
+                ret crypto.rsaVerify(crypto.Hash.Sha256, rsa, data, padded(value, rsa.n.len()))
+            }
+            ret false
+        }
+        crypto.Curve curve
+        crypto.Hash hash
+        i64 size = 0
+        if (algorithm != kind || !curveOf(kind, ref curve, ref hash, ref size)) {
+            ret false
+        }
+        k.str()  // the name of the curve
+        list<u8> point = k.block()
+        Reader numbers = Reader(move value)
+        list<u8> r = numbers.mpint()
+        list<u8> t = numbers.mpint()
+        if (r.len() > size || t.len() > size) {
+            ret false
+        }
+        list<u8> both = padded(r, size)
+        append(ref both, padded(t, size))
+        ret crypto.ecdsaVerify(curve, hash, point, data, both)
+    } catch (Exception e) {
+        ret false
+    }
+}
+
+// A private key, of a user: what 'readKey' and 'parseKey' give, for 'Client.loginKey'.
+// It is kept in memory in clear.
+public struct Key {
+    string kind
+    list<u8> blob  // its public key
+    list<u8> seed  // of Ed25519
+    crypto.RsaKey rsa
+    list<u8> scalar        // of ECDSA
+    public string comment  // the note at the end of the key, often user@host
+
+    // The public key of this key: what the server has in 'authorized_keys'.
+    public PublicKey publicKey() const {
+        PublicKey key
+        key.kind = kind
+        key.blob = blob
+        ret key
+    }
+}
+
+// The signature of the data with a private key, as SSH sends it.
+list<u8> signWith(Key key, string algorithm, list<u8> data) {
+    Writer w
+    w.str(algorithm)
+    if (key.kind == "ssh-ed25519") {
+        w.block(crypto.ed25519Sign(key.seed, data))
+    } else if (key.kind == "ssh-rsa") {
+        w.block(crypto.rsaSign(algorithm == "rsa-sha2-256" ? crypto.Hash.Sha256 : crypto.Hash.Sha512, key.rsa, data))
+    } else {
+        crypto.Curve curve
+        crypto.Hash hash
+        i64 size = 0
+        curveOf(key.kind, ref curve, ref hash, ref size)
+        list<u8> both = crypto.ecdsaSign(curve, hash, key.scalar, data)
+        Writer numbers
+        numbers.mpint(slice(both, 0, size))
+        numbers.mpint(slice(both, size, 2 * size))
+        w.block(numbers.bytes)
+    }
+    ret w.bytes
+}
+
+// A counter of AES in CTR mode, `blocks` further.
+list<u8> counterAfter(list<u8> counter, i64 blocks) {
+    list<u8> next = counter.copy()
+    i64 carry = blocks
+    for (i64 i = next.len() - 1; i >= 0 && carry > 0; i--) {
+        i64 sum = i64(next[i]) + (carry & 0xFF)
+        next[i] = u8(sum & 0xFF)
+        carry = (carry >> 8) + (sum >> 8)
+    }
+    ret next
+}
+
+// A private key from the text of its file, in the format of OpenSSH, the one that
+// starts with "-----BEGIN OPENSSH PRIVATE KEY-----": Ed25519, RSA or ECDSA. The
+// passphrase is the one of the key, or "" for a key without one. An exception for a
+// wrong passphrase, and for a text that is not such a key; the keys in the old format
+// of PEM are converted with 'ssh-keygen -p -f file'.
+public Key parseKey(string text, string passphrase) {
+    string first = "-----BEGIN OPENSSH PRIVATE KEY-----"
+    string last = "-----END OPENSSH PRIVATE KEY-----"
+    i64 start = text.find(first)
+    i64 end = text.find(last)
+    if (start < 0 || end < start) {
+        if (text.contains("PRIVATE KEY-----")) {
+            throw Error("the private key is in the old format of PEM: ssh-keygen -p -f file writes it in the one of OpenSSH")
+        }
+        throw Error("the text is not a private key of OpenSSH")
+    }
+    string encoded
+    for (string line in text.slice(start + first.len(), end).split("\n")) {
+        encoded += line.trim()
+    }
+    Key key
+    try {
+        Reader r = Reader(crypto.fromBase64(encoded))
+        if (r.take(14) != "openssh-key-v1".bytes() || r.byte() != 0) {
+            throw Error("no mark")
+        }
+        string cipher = r.str()
+        string kdf = r.str()
+        Reader options = Reader(r.block())
+        if (r.number() != 1) {
+            throw Error("more keys")
+        }
+        r.block()  // the public key, which is inside again
+        list<u8> inside = r.block()
+        if (cipher != "none") {
+            if (passphrase.len() == 0) {
+                throw Error("the private key has a passphrase")
+            }
+            if (kdf != "bcrypt") {
+                throw Error(format("the private key is protected with {}, which this package does not have", kdf))
+            }
+            list<u8> salt = options.block()
+            i64 rounds = i64(options.number())
+            if (cipher == "aes256-ctr" || cipher == "aes192-ctr" || cipher == "aes128-ctr") {
+                i64 size = cipher == "aes256-ctr" ? 32 : cipher == "aes192-ctr" ? 24 : 16
+                list<u8> material = bcryptPbkdf(passphrase.bytes(), salt, size + 16, rounds)
+                inside = crypto.aesCtr(slice(material, 0, size), slice(material, size, size + 16), inside)
+            } else if (cipher == "aes256-gcm@openssh.com" || cipher == "aes128-gcm@openssh.com") {
+                i64 size = cipher == "aes256-gcm@openssh.com" ? 32 : 16
+                list<u8> material = bcryptPbkdf(passphrase.bytes(), salt, size + 12, rounds)
+                append(ref inside, r.take(16))  // the tag follows the block
+                try {
+                    list<u8> none
+                    inside = crypto.decrypt(crypto.Cipher.AesGcm, slice(material, 0, size), slice(material, size, size + 12),
+                        inside, none)
+                } catch (Exception e) {
+                    throw Error("the passphrase of the private key is wrong")
+                }
+            } else {
+                throw Error(format("the private key is encrypted with {}, which this package does not have", cipher))
+            }
+        }
+        Reader p = Reader(move inside)
+        if (p.number() != p.number()) {
+            if (cipher != "none") {
+                throw Error("the passphrase of the private key is wrong")
+            }
+            throw Error("damaged")
+        }
+        key.kind = p.str()
+        Writer w
+        w.str(key.kind)
+        if (key.kind == "ssh-ed25519") {
+            list<u8> open = p.block()
+            list<u8> secret = p.block()
+            if (open.len() != 32 || secret.len() != 64) {
+                throw Error("sizes")
+            }
+            key.seed = slice(secret, 0, 32)
+            w.block(open)
+        } else if (key.kind == "ssh-rsa") {
+            key.rsa.n = p.mpint()
+            key.rsa.e = p.mpint()
+            key.rsa.d = p.mpint()
+            p.mpint()  // the inverse of q, which is computed again
+            key.rsa.p = p.mpint()
+            key.rsa.q = p.mpint()
+            w.mpint(key.rsa.e)
+            w.mpint(key.rsa.n)
+        } else {
+            crypto.Curve curve
+            crypto.Hash hash
+            i64 size = 0
+            if (!curveOf(key.kind, ref curve, ref hash, ref size)) {
+                throw Error(format("the private key is of the kind {}, which this package does not have", key.kind))
+            }
+            string name = p.str()
+            list<u8> point = p.block()
+            key.scalar = padded(p.mpint(), size)
+            w.str(name)
+            w.block(point)
+        }
+        key.comment = p.str()
+        key.blob = w.bytes
+    } catch (Error e) {
+        if (e.message().startsWith("the p")) {  // the reasons that say what to do
+            throw
+        }
+        throw Error("the text is not a private key of OpenSSH: it is damaged")
+    }
+    ret key
+}
+
+// The private key of a file, as 'parseKey' reads it: 'readKey("C:/Users/anna/.ssh/id_ed25519", "")'.
+public Key readKey(string path, string passphrase) {
+    string text
+    try {
+        text = fs.readText(path)
+    } catch (Exception e) {
+        throw Error(format("cannot read the private key {}: {}", path, e.message()))
+    }
+    try {
+        ret parseKey(text, passphrase)
+    } catch (Exception e) {
+        throw Error(format("cannot read the private key {}: {}", path, e.message()))
+    }
+}
+
+// ---- The servers that the user knows: the file known_hosts ----
+
+// Which servers a connection trusts.
+public enum Hosts {
+    Known   // only the servers of the file 'known_hosts', with the key written there
+    AddNew  // also a server that is not in the file, whose key is added to it
+    Any     // every server, without looking at its key: for tests only
+}
+
+// What 'connectWith' can change.
+public struct Options {
+    public Hosts hosts         // which servers to trust: 'Hosts.Known' when not given
+    public string knownHosts   // the file of the known servers; when empty, '.ssh/known_hosts' in the folder of the user
+    public string fingerprint  // when not empty, the server must have this key, as "SHA256:...", and no file is read
+    public i64 timeout = -1    // how long to wait for the server each time, in milliseconds; -1 as long as it takes
+    string ciphers             // for the tests: the ciphers to offer, in place of all
+    string macs                // and the HMACs
+}
+
+// A line of known_hosts.
+struct HostLine {
+    string marker  // "", "@revoked" or "@cert-authority"
+    string names
+    PublicKey key
+}
+
+// The folder of the user.
+string home() {
+    if (os.hasEnv("HOME")) {
+        ret os.env("HOME")
+    }
+    if (os.hasEnv("USERPROFILE")) {
+        ret os.env("USERPROFILE")
+    }
+    throw Error("cannot find the folder of the user: neither HOME nor USERPROFILE is set")
+}
+
+string hostsFile(Options options) {
+    if (options.knownHosts.len() > 0) {
+        ret options.knownHosts
+    }
+    ret home() + "/.ssh/known_hosts"
+}
+
+// The lines of a file of known servers; none when the file is not there.
+list<HostLine> readHosts(string path) {
+    list<HostLine> lines
+    if (!fs.exists(path)) {
+        ret lines
+    }
+    for (string row in fs.readText(path).split("\n")) {
+        string line = row.trim()
+        if (line.len() == 0 || line.startsWith("#")) {
+            continue
+        }
+        HostLine found
+        if (line.startsWith("@")) {
+            i64 space = line.find(" ")
+            if (space < 0) {
+                continue
+            }
+            found.marker = line.slice(0, space)
+            line = line.slice(space + 1, line.len()).trim()
+        }
+        i64 space = line.find(" ")
+        if (space < 0) {
+            continue
+        }
+        found.names = line.slice(0, space)
+        try {
+            found.key = parsePublicKey(line.slice(space + 1, line.len()))
+        } catch (Exception e) {
+            continue  // a line that is not a key, as those of SSH 1
+        }
+        lines.add(move found)
+    }
+    ret lines
+}
+
+// Whether a pattern with '*' and '?' is the whole text.
+bool wildcard(string pattern, string text) {
+    i64 p = 0
+    i64 t = 0
+    i64 star = -1
+    i64 mark = 0
+    for (t < text.len()) {
+        if (p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t])) {
+            p++
+            t++
+        } else if (p < pattern.len() && pattern[p] == '*') {
+            star = p
+            mark = t
+            p++
+        } else if (star >= 0) {
+            p = star + 1
+            mark++
+            t = mark
+        } else {
+            ret false
+        }
+    }
+    for (p < pattern.len() && pattern[p] == '*') {
+        p++
+    }
+    ret p == pattern.len()
+}
+
+// Whether the names of a line of known_hosts are those of a server: patterns
+// between commas, or a name hidden by its HMAC.
+bool namesMatch(string names, string name) {
+    if (names.startsWith("|1|")) {
+        list<string> parts = names.split("|")
+        if (parts.len() != 4) {
+            ret false
+        }
+        try {
+            ret same(crypto.hmac(crypto.Hash.Sha1, crypto.fromBase64(parts[2]), name.bytes()), crypto.fromBase64(parts[3]))
+        } catch (Exception e) {
+            ret false
+        }
+    }
+    bool found = false
+    for (string pattern in names.split(",")) {
+        if (pattern.startsWith("!")) {
+            if (wildcard(pattern.slice(1, pattern.len()), name)) {
+                ret false
+            }
+        } else if (wildcard(pattern, name)) {
+            found = true
+        }
+    }
+    ret found
+}
+
+// The name of a server in known_hosts.
+string hostName(string host, i32 port) {
+    if (port == 22) {
+        ret host.lower()
+    }
+    ret format("[{}]:{}", host.lower(), port)
+}
+
+enum HostState {
+    Known
+    Unknown
+    Changed
+    Revoked
+}
+
+// What the file says of a server with a key.
+HostState lookup(list<HostLine> lines, string name, PublicKey key) {
+    bool changed = false
+    bool known = false
+    for (HostLine line in lines) {
+        if (line.marker == "@revoked") {
+            if (line.key.blob == key.blob) {
+                ret HostState.Revoked
+            }
+            continue
+        }
+        if (line.marker != "" || !namesMatch(line.names, name)) {
+            continue
+        }
+        if (line.key.kind == key.kind) {
+            if (line.key.blob == key.blob) {
+                known = true
+            } else {
+                changed = true
+            }
+        }
+    }
+    if (known) {
+        ret HostState.Known
+    }
+    ret changed ? HostState.Changed : HostState.Unknown
+}
+
+// The kinds of key that the file has for a server, in its order.
+list<string> knownKinds(list<HostLine> lines, string name) {
+    list<string> kinds
+    for (HostLine line in lines) {
+        if (line.marker == "" && namesMatch(line.names, name)) {
+            bool there = false
+            for (string kind in kinds) {
+                if (kind == line.key.kind) {
+                    there = true
+                }
+            }
+            if (!there) {
+                kinds.add(line.key.kind)
+            }
+        }
+    }
+    ret kinds
+}
+
+// ---- The connection: versions, exchange of keys, encrypted packets (RFC 4253) ----
+
+const i32 cipherNone = 0
+const i32 cipherChaCha = 1  // chacha20-poly1305@openssh.com
+const i32 cipherGcm = 2     // aes128-gcm@openssh.com and aes256-gcm@openssh.com
+const i32 cipherCtr = 3     // aes128-ctr, aes192-ctr and aes256-ctr, with an HMAC
+
+const i64 windowSize = 2097152  // how much a channel lets the server send before it is told to go on
+const i64 packetSize = 32768    // the most data in one message of a channel
+
+// The keys of one direction of the connection.
+struct Direction {
+    i32 cipher
+    list<u8> key
+    list<u8> iv  // of AES-GCM, with its counter, and the counter of AES in CTR mode
+    list<u8> macKey
+    crypto.Hash macHash
+    i64 macSize
+    bool etm      // the HMAC is of the encrypted packet, whose length is in clear
+    u32 sequence  // the number of the next packet
+}
+
+// What a command left: its output, its errors and its exit status. Printed with
+// '{}' it is the output as text.
+public struct Result {
+    public i32 status       // the exit status of the command; -1 when the server gave none, as for a signal
+    public list<u8> output  // what the command wrote on its standard output
+    public list<u8> errors  // what it wrote on its standard error
+    public string signal    // the signal that ended the command, as "KILL", or empty
+
+    // The output as text.
+    public string text() const {
+        ret textOf(output)
+    }
+
+    // The errors as text.
+    public string errorText() const {
+        ret textOf(errors)
+    }
+}
+
+// A command or a shell that runs on the server: what 'Client.start' and
+// 'Client.shell' give, for 'send', 'receive' and 'finish' of the same client.
+public struct Session {
+    i64 id = -1
+}
+
+// A file open on the server: what 'Client.openFile' gives, for 'readAt', 'writeAt'
+// and 'closeFile' of the same client.
+public struct RemoteFile {
+    list<u8> handle
+    string name
+}
+
+// A file or a folder of the server, for 'Client.listFolder' and 'Client.info'.
+public struct Entry {
+    public string name      // its name, without the folder
+    public i64 size         // its size in bytes
+    public bool isFolder    // whether it is a folder
+    public bool isLink      // whether it is a symbolic link
+    public u32 permissions  // its bits of Unix: the last nine are the permissions, as 644 in octal
+    public i64 modified     // when it was changed, in seconds from 1970
+    public u32 user         // the number of its owner
+    public u32 group        // the number of its group
+}
+
+// A channel of the connection: a command, a shell or SFTP.
+struct Channel {
+    bool used
+    u32 remote        // its number for the server
+    i64 remoteWindow  // how much the server lets us send
+    i64 remotePacket  // the most data in one message
+    i64 localWindow   // how much we let the server send
+    list<u8> output
+    i64 outputAt  // how much of the output is read
+    list<u8> errors
+    bool ended   // the server sends no more data
+    bool closed  // the server closed the channel
+    bool sentClose
+    i32 reply  // of a request: 0 none yet, 1 success, 2 failure
+    i32 status = -1
+    string signal
+}
+
+// A connection to a server of SSH. It is not copied, only moved, and is closed when
+// it ends.
+public struct Client {
+    net.Connection link
+    string peer     // host:port, for the messages
+    list<u8> inbox  // what the server sent and is not read yet
+    i64 inboxAt
+    string ourVersion
+    string serverVersion
+    list<u8> sessionId
+    Direction sending
+    Direction receiving
+    bool strict        // strict KEX: no other messages in the first exchange, counters from zero
+    bool exchanging    // an exchange of keys is running
+    bool exchanged     // the first exchange is done
+    i64 exchangeCount  // how many exchanges were made
+    PublicKey serverKey
+    string serverSigns  // the signatures that the server says it takes from a user
+    string bannerText
+    bool loggedIn
+    bool serviceAsked   // the server was asked for the login
+    string preferred    // the kinds of key of the server to ask first: those that known_hosts has
+    string onlyCiphers  // the ciphers to offer, when not all
+    string onlyMacs
+    list<Channel> channels
+    i64 sftpChannel = -1
+    u32 sftpNext
+    list<list<u8>> sftpStash  // the answers of SFTP that arrived before their turn
+    bool sftpRename           // the server has the rename of POSIX, which replaces
+
+    ~Client() {
+        close()
+    }
+
+    // Closes the connection, telling the server; the destructor does it too, and a
+    // second call does nothing.
+    public void close() {
+        if (peer.len() == 0) {
+            ret
+        }
+        try {
+            if (exchanged && !exchanging) {
+                Writer w
+                w.byte(1)     // SSH_MSG_DISCONNECT
+                w.number(11)  // by application
+                w.str("")
+                w.str("")
+                sendPacket(w.bytes)
+            }
+        } catch (Exception e) {
+            // The connection is gone already.
+        }
+        peer = ""
+        link.close()
+    }
+
+    // The key of the server, checked when the connection was made.
+    public PublicKey hostKey() const {
+        ret serverKey
+    }
+
+    // What the server showed before the login, as a notice of its owner; often empty.
+    public string banner() const {
+        ret bannerText
+    }
+
+    // ---- Bytes from the server ----
+
+    // Waits until `count` bytes are there to read.
+    void fill(i64 count) {
+        for (inbox.len() - inboxAt < count) {
+            if (inboxAt > 0 && inboxAt == inbox.len()) {
+                inbox.clear()
+                inboxAt = 0
+            } else if (inboxAt > 1048576) {
+                inbox = slice(inbox, inboxAt, inbox.len())
+                inboxAt = 0
+            }
+            list<u8> more = link.read(65536)
+            if (more.len() == 0) {
+                throw Error(format("the server {} closed the connection", peer))
+            }
+            append(ref inbox, more)
+        }
+    }
+
+    list<u8> peek(i64 from, i64 count) const {
+        ret slice(inbox, inboxAt + from, inboxAt + from + count)
+    }
+
+    // The first line that starts with "SSH-": the version of the server.
+    string readVersion() {
+        for (i64 lines = 0; lines < 64; lines++) {
+            list<u8> line
+            for (true) {
+                fill(1)
+                u8 b = inbox[inboxAt]
+                inboxAt++
+                if (b == '\n') {
+                    break
+                }
+                line.add(b)
+                if (line.len() > 1024) {
+                    throw Error(format("{} is not a server of SSH", peer))
+                }
+            }
+            string text = textOf(line).trim()
+            if (text.startsWith("SSH-")) {
+                if (!text.startsWith("SSH-2.0-") && !text.startsWith("SSH-1.99-")) {
+                    throw Error(format("the server {} speaks only an old version of SSH: {}", peer, text))
+                }
+                ret text
+            }
+        }
+        throw Error(format("{} is not a server of SSH", peer))
+    }
+
+    // ---- Packets ----
+
+    list<u8> chachaNonce(u32 sequence) const {
+        Writer w
+        w.number(0)
+        w.number(0)
+        w.number(sequence)
+        ret w.bytes
+    }
+
+    // Sends a message in a packet, encrypted with the keys of the moment.
+    void sendPacket(list<u8> payload) {
+        i32 cipher = sending.cipher
+        i64 block = cipher == cipherGcm || cipher == cipherCtr ? 16 : 8
+        bool lengthApart = cipher == cipherChaCha || cipher == cipherGcm || (cipher == cipherCtr && sending.etm)
+        i64 body = 1 + payload.len()
+        i64 counted = lengthApart ? body : body + 4
+        i64 padding = block - counted % block
+        if (padding < 4) {
+            padding += block
+        }
+        Writer w
+        w.number(u32(body + padding))
+        w.byte(u8(padding))
+        w.plain(payload)
+        w.plain(crypto.random(padding))
+        list<u8> size = slice(w.bytes, 0, 4)
+        list<u8> rest = slice(w.bytes, 4, w.bytes.len())
+        list<u8> packet
+        if (cipher == cipherNone) {
+            packet = move w.bytes
+        } else if (cipher == cipherChaCha) {
+            list<u8> nonce = chachaNonce(sending.sequence)
+            list<u8> zeros
+            for (i64 i = 0; i < 32; i++) {
+                zeros.add(0)
+            }
+            list<u8> main = slice(sending.key, 0, 32)
+            packet = crypto.chacha20(slice(sending.key, 32, 64), nonce, 0, size)
+            list<u8> once = crypto.chacha20(main, nonce, 0, zeros)
+            append(ref packet, crypto.chacha20(main, nonce, 1, rest))
+            list<u8> tag = crypto.poly1305(once, packet)
+            append(ref packet, tag)
+        } else if (cipher == cipherGcm) {
+            packet = size.copy()
+            append(ref packet, crypto.encrypt(crypto.Cipher.AesGcm, sending.key, sending.iv, rest, size))
+            sending.iv = nextIv(sending.iv)
+        } else if (sending.etm) {
+            packet = size.copy()
+            append(ref packet, crypto.aesCtr(sending.key, sending.iv, rest))
+            sending.iv = counterAfter(sending.iv, rest.len() / 16)
+            Writer signed
+            signed.number(sending.sequence)
+            signed.plain(packet)
+            append(ref packet, crypto.hmac(sending.macHash, sending.macKey, signed.bytes))
+        } else {
+            Writer signed
+            signed.number(sending.sequence)
+            signed.plain(w.bytes)
+            packet = crypto.aesCtr(sending.key, sending.iv, w.bytes)
+            sending.iv = counterAfter(sending.iv, w.bytes.len() / 16)
+            append(ref packet, crypto.hmac(sending.macHash, sending.macKey, signed.bytes))
+        }
+        link.write(packet)
+        sending.sequence = wrapAdd(sending.sequence, 1)
+    }
+
+    // The length that a packet says, checked.
+    i64 packetLength(list<u8> size) const {
+        i64 length = i64(u32(size[0]) << 24 | u32(size[1]) << 16 | u32(size[2]) << 8 | u32(size[3]))
+        if (length < 2 || length > 300000) {
+            throw Error(format("the server {} sent a packet of SSH that cannot be: its keys and ours differ", peer))
+        }
+        ret length
+    }
+
+    // The next packet of the server, decrypted and checked: its message.
+    list<u8> readPacket() {
+        i32 cipher = receiving.cipher
+        list<u8> body  // the length of the padding, the message and the padding
+        string wrong = format("the server {} sent a packet of SSH that is not authentic", peer)
+        if (cipher == cipherNone) {
+            fill(4)
+            i64 length = packetLength(peek(0, 4))
+            fill(4 + length)
+            body = peek(4, length)
+            inboxAt += 4 + length
+        } else if (cipher == cipherChaCha) {
+            list<u8> nonce = chachaNonce(receiving.sequence)
+            fill(4)
+            i64 length = packetLength(crypto.chacha20(slice(receiving.key, 32, 64), nonce, 0, peek(0, 4)))
+            fill(4 + length + 16)
+            list<u8> zeros
+            for (i64 i = 0; i < 32; i++) {
+                zeros.add(0)
+            }
+            list<u8> main = slice(receiving.key, 0, 32)
+            list<u8> once = crypto.chacha20(main, nonce, 0, zeros)
+            if (!same(crypto.poly1305(once, peek(0, 4 + length)), peek(4 + length, 16))) {
+                throw Error(wrong)
+            }
+            body = crypto.chacha20(main, nonce, 1, peek(4, length))
+            inboxAt += 4 + length + 16
+        } else if (cipher == cipherGcm) {
+            fill(4)
+            list<u8> size = peek(0, 4)
+            i64 length = packetLength(size)
+            fill(4 + length + 16)
+            try {
+                body = crypto.decrypt(crypto.Cipher.AesGcm, receiving.key, receiving.iv, peek(4, length + 16), size)
+            } catch (Exception e) {
+                throw Error(wrong)
+            }
+            receiving.iv = nextIv(receiving.iv)
+            inboxAt += 4 + length + 16
+        } else if (receiving.etm) {
+            fill(4)
+            i64 length = packetLength(peek(0, 4))
+            fill(4 + length + receiving.macSize)
+            Writer signed
+            signed.number(receiving.sequence)
+            signed.plain(peek(0, 4 + length))
+            if (length % 16 != 0 ||
+                !same(crypto.hmac(receiving.macHash, receiving.macKey, signed.bytes), peek(4 + length, receiving.macSize))) {
+                throw Error(wrong)
+            }
+            body = crypto.aesCtr(receiving.key, receiving.iv, peek(4, length))
+            receiving.iv = counterAfter(receiving.iv, length / 16)
+            inboxAt += 4 + length + receiving.macSize
+        } else {
+            fill(16)
+            list<u8> first = crypto.aesCtr(receiving.key, receiving.iv, peek(0, 16))
+            i64 length = packetLength(first)
+            if ((length + 4) % 16 != 0) {
+                throw Error(wrong)
+            }
+            fill(4 + length + receiving.macSize)
+            Writer signed
+            signed.number(receiving.sequence)
+            signed.plain(first)
+            signed.plain(crypto.aesCtr(receiving.key, counterAfter(receiving.iv, 1), peek(16, length - 12)))
+            if (!same(crypto.hmac(receiving.macHash, receiving.macKey, signed.bytes), peek(4 + length, receiving.macSize))) {
+                throw Error(wrong)
+            }
+            body = slice(signed.bytes, 8, signed.bytes.len())
+            receiving.iv = counterAfter(receiving.iv, (length + 4) / 16)
+            inboxAt += 4 + length + receiving.macSize
+        }
+        receiving.sequence = wrapAdd(receiving.sequence, 1)
+        i64 padding = i64(body[0])
+        if (padding < 4 || padding + 1 >= body.len()) {
+            throw Error(wrong)
+        }
+        ret slice(body, 1, body.len() - padding)
+    }
+
+    // The next message that is not of the connection itself: those that say nothing
+    // are skipped, a new exchange of keys is made, and a server that leaves is an
+    // exception.
+    list<u8> readMessage() {
+        for (true) {
+            list<u8> message = readPacket()
+            u8 kind = message[0]
+            if (kind == 1) {  // SSH_MSG_DISCONNECT
+                Reader r = Reader(move message)
+                r.byte()
+                r.number()
+                string why = r.str()
+                throw Error(format("the server {} closed the connection: {}", peer, why.len() > 0 ? why : "no reason given"))
+            }
+            if (kind == 2 || kind == 3 || kind == 4) {  // IGNORE, UNIMPLEMENTED, DEBUG
+                if (strict && !exchanged) {
+                    throw Error(format("the server {} sent a message that the first exchange of keys forbids", peer))
+                }
+                continue
+            }
+            if (exchanging) {
+                ret message
+            }
+            if (kind == 7) {  // SSH_MSG_EXT_INFO
+                Reader r = Reader(move message)
+                r.byte()
+                i64 count = i64(r.number())
+                for (i64 i = 0; i < count; i++) {
+                    string name = r.str()
+                    string value = r.str()
+                    if (name == "server-sig-algs") {
+                        serverSigns = value
+                    }
+                }
+                continue
+            }
+            if (kind == 20) {  // SSH_MSG_KEXINIT: the server wants new keys
+                exchange(move message)
+                continue
+            }
+            if (kind == 80) {  // SSH_MSG_GLOBAL_REQUEST: we have none to grant
+                Reader r = Reader(move message)
+                r.byte()
+                r.str()
+                if (r.flag()) {
+                    Writer w
+                    w.byte(82)  // SSH_MSG_REQUEST_FAILURE
+                    sendPacket(w.bytes)
+                }
+                continue
+            }
+            ret message
+        }
+        ret list<u8>()
+    }
+
+    // ---- The exchange of keys: curve25519-sha256 (RFC 8731) ----
+
+    // Makes the keys of the connection with the server, the first time and each time
+    // the server asks for new ones, with its request in `theirs`.
+    void exchange(move list<u8> theirs) {
+        exchanging = true
+        string hostKinds = "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256"
+        if (exchanged) {
+            hostKinds = algorithmsOf(serverKey.kind)  // the key cannot change later
+        } else if (preferred.len() > 0) {
+            hostKinds = preferred
+        }
+        string ciphers =
+            "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr"
+        string macs = "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512"
+        if (onlyCiphers.len() > 0) {
+            ciphers = onlyCiphers
+        }
+        if (onlyMacs.len() > 0) {
+            macs = onlyMacs
+        }
+        string exchanges = "curve25519-sha256,curve25519-sha256@libssh.org"
+        Writer ours
+        ours.byte(20)  // SSH_MSG_KEXINIT
+        ours.plain(crypto.random(16))
+        ours.str(exchanged ? exchanges : exchanges + ",ext-info-c,kex-strict-c-v00@openssh.com")
+        ours.str(hostKinds)
+        ours.str(ciphers)
+        ours.str(ciphers)
+        ours.str(macs)
+        ours.str(macs)
+        ours.str("none")
+        ours.str("none")
+        ours.str("")
+        ours.str("")
+        ours.flag(false)
+        ours.number(0)
+        sendPacket(ours.bytes)
+        if (theirs.len() == 0) {
+            theirs = readPacket()  // the first message of a server is this one
+            if (theirs[0] != 20) {
+                throw Error(format("the server {} did not start with its algorithms", peer))
+            }
+        }
+        Reader r = Reader(theirs.copy())
+        r.take(17)
+        string theirExchanges = r.str()
+        string theirKinds = r.str()
+        string cipherOut = pick(ciphers, r.str(), "cipher")
+        string cipherIn = pick(ciphers, r.str(), "cipher")
+        string theirMacsOut = r.str()
+        string theirMacsIn = r.str()
+        r.str()
+        r.str()
+        r.str()
+        r.str()
+        bool guessed = r.flag()
+        pick(exchanges, theirExchanges, "exchange of keys")
+        string hostKind = pick(hostKinds, theirKinds, "kind of key of the server")
+        if (!exchanged) {
+            for (string name in theirExchanges.split(",")) {
+                if (name == "kex-strict-s-v00@openssh.com") {
+                    strict = true
+                }
+            }
+        }
+        if (guessed && (!theirExchanges.startsWith("curve25519-sha256") || theirKinds.split(",")[0] != hostKind)) {
+            readMessage()  // a guess of the server that was wrong
+        }
+
+        list<u8> secret = crypto.random(32)
+        list<u8> open = crypto.x25519PublicKey(secret)
+        Writer start
+        start.byte(30)  // SSH_MSG_KEX_ECDH_INIT
+        start.block(open)
+        sendPacket(start.bytes)
+        Reader reply = Reader(readMessage())
+        if (reply.byte() != 31) {  // SSH_MSG_KEX_ECDH_REPLY
+            throw Error(format("the server {} did not answer the exchange of keys", peer))
+        }
+        PublicKey key
+        key.blob = reply.block()
+        list<u8> theirOpen = reply.block()
+        list<u8> signature = reply.block()
+        Reader kindOf = Reader(key.blob.copy())
+        key.kind = kindOf.str()
+        if (theirOpen.len() != 32) {
+            throw Error(format("the server {} sent a key of the exchange that is not valid", peer))
+        }
+        list<u8> shared = crypto.x25519(secret, theirOpen)
+
+        Writer h
+        h.str(ourVersion)
+        h.str(serverVersion)
+        h.block(ours.bytes)
+        h.block(theirs)
+        h.block(key.blob)
+        h.block(open)
+        h.block(theirOpen)
+        h.mpint(shared)
+        list<u8> hash = crypto.sha256(h.bytes)
+        if (!verifySignature(key, hostKind, signature, hash)) {
+            throw Error(format("the server {} did not prove that it has its key", peer))
+        }
+        if (!exchanged) {
+            sessionId = hash.copy()
+            serverKey = move key
+        } else if (key.blob != serverKey.blob) {
+            throw Error(format("the server {} changed its key during the connection", peer))
+        }
+
+        Writer done
+        done.byte(21)  // SSH_MSG_NEWKEYS
+        sendPacket(done.bytes)
+        sending = direction(cipherOut, pickMac(cipherOut, macs, theirMacsOut), shared, hash, 'A', 'C', 'E', sending.sequence)
+        if (strict) {
+            sending.sequence = 0
+        }
+        list<u8> last = readMessage()
+        if (last[0] != 21) {
+            throw Error(format("the server {} did not end the exchange of keys", peer))
+        }
+        receiving = direction(cipherIn, pickMac(cipherIn, macs, theirMacsIn), shared, hash, 'B', 'D', 'F', receiving.sequence)
+        if (strict) {
+            receiving.sequence = 0
+        }
+        exchanging = false
+        exchanged = true
+        exchangeCount++
+    }
+
+    // The HMAC of a direction: none with the ciphers that authenticate by themselves.
+    string pickMac(string cipher, string ours, string theirs) const {
+        if (cipher.endsWith("-ctr")) {
+            ret pick(ours, theirs, "HMAC")
+        }
+        ret ""
+    }
+
+    // Bytes of key from the secret of the exchange (RFC 4253 §7.2).
+    list<u8> derive(list<u8> shared, list<u8> hash, u8 letter, i64 size) const {
+        Writer w
+        w.mpint(shared)
+        w.plain(hash)
+        w.byte(letter)
+        w.plain(sessionId)
+        list<u8> key = crypto.sha256(w.bytes)
+        for (key.len() < size) {
+            Writer more
+            more.mpint(shared)
+            more.plain(hash)
+            more.plain(key)
+            append(ref key, crypto.sha256(more.bytes))
+        }
+        ret slice(key, 0, size)
+    }
+
+    // The keys of a direction, for its cipher and its HMAC.
+    Direction direction(string cipher, string mac, list<u8> shared, list<u8> hash, u8 ivLetter, u8 keyLetter, u8 macLetter,
+        u32 sequence) const {
+        Direction d
+        d.sequence = sequence
+        if (cipher == "chacha20-poly1305@openssh.com") {
+            d.cipher = cipherChaCha
+            d.key = derive(shared, hash, keyLetter, 64)
+        } else if (cipher.endsWith("-gcm@openssh.com")) {
+            d.cipher = cipherGcm
+            d.key = derive(shared, hash, keyLetter, cipher.startsWith("aes256") ? 32 : 16)
+            d.iv = derive(shared, hash, ivLetter, 12)
+        } else {
+            d.cipher = cipherCtr
+            d.key = derive(shared, hash, keyLetter, cipher.startsWith("aes256") ? 32 : cipher.startsWith("aes192") ? 24 : 16)
+            d.iv = derive(shared, hash, ivLetter, 16)
+            d.etm = mac.endsWith("-etm@openssh.com")
+            if (mac.startsWith("hmac-sha2-512")) {
+                d.macHash = crypto.Hash.Sha512
+                d.macSize = 64
+            } else {
+                d.macHash = crypto.Hash.Sha256
+                d.macSize = 32
+            }
+            d.macKey = derive(shared, hash, macLetter, d.macSize)
+        }
+        ret d
+    }
+
+    // ---- The login (RFC 4252) ----
+
+    void startLogin() {
+        if (loggedIn) {
+            throw Error(format("the login to {} is done already", peer))
+        }
+        if (serviceAsked) {
+            ret
+        }
+        Writer w
+        w.byte(5)  // SSH_MSG_SERVICE_REQUEST
+        w.str("ssh-userauth")
+        sendPacket(w.bytes)
+        list<u8> answer = readMessage()
+        if (answer[0] != 6) {
+            throw Error(format("the server {} takes no logins", peer))
+        }
+        serviceAsked = true
+    }
+
+    // The answer to a request of login: true when the user is in, false when the
+    // server refuses, with the ways it would take in `ways`. The messages of the
+    // other kinds are given back in `other`.
+    bool loginAnswer(ref string ways, ref list<u8> other) {
+        for (true) {
+            list<u8> message = readMessage()
+            u8 kind = message[0]
+            if (kind == 52) {  // SSH_MSG_USERAUTH_SUCCESS
+                loggedIn = true
+                ret true
+            }
+            if (kind == 53) {  // SSH_MSG_USERAUTH_BANNER
+                Reader r = Reader(move message)
+                r.byte()
+                bannerText += r.str()
+                continue
+            }
+            if (kind == 51) {  // SSH_MSG_USERAUTH_FAILURE
+                Reader r = Reader(move message)
+                r.byte()
+                ways = r.str()
+                ret false
+            }
+            other = move message
+            ret false
+        }
+        ret false
+    }
+
+    // Logs a user in with a password. An exception when the server refuses it, which
+    // says the ways of login that the server takes.
+    public void loginPassword(string user, string password) {
+        startLogin()
+        Writer w
+        w.byte(50)  // SSH_MSG_USERAUTH_REQUEST
+        w.str(user)
+        w.str("ssh-connection")
+        w.str("password")
+        w.flag(false)
+        w.str(password)
+        sendPacket(w.bytes)
+        string ways
+        list<u8> other
+        if (loginAnswer(ref ways, ref other)) {
+            ret
+        }
+        if (other.len() > 0) {
+            if (other[0] == 60) {  // SSH_MSG_USERAUTH_PASSWD_CHANGEREQ
+                throw Error(format("cannot log in to {} as {}: the server wants a new password", peer, user))
+            }
+            throw Error(format("cannot log in to {} as {}: the server sent a message that is not of the login", peer, user))
+        }
+        // Many servers ask the password with questions, as those with PAM.
+        bool asks = false
+        for (string way in ways.split(",")) {
+            if (way == "keyboard-interactive") {
+                asks = true
+            }
+        }
+        if (asks && answerQuestions(user, password, ref ways)) {
+            ret
+        }
+        throw Error(format("cannot log in to {} as {}: the server refused the password, and takes {}", peer, user, ways))
+    }
+
+    // The login where the server asks questions: each one is answered with the password.
+    bool answerQuestions(string user, string password, ref string ways) {
+        Writer w
+        w.byte(50)
+        w.str(user)
+        w.str("ssh-connection")
+        w.str("keyboard-interactive")
+        w.str("")
+        w.str("")
+        sendPacket(w.bytes)
+        for (i64 turns = 0; turns < 8; turns++) {
+            list<u8> other
+            if (loginAnswer(ref ways, ref other)) {
+                ret true
+            }
+            if (other.len() == 0 || other[0] != 60) {  // SSH_MSG_USERAUTH_INFO_REQUEST
+                ret false
+            }
+            Reader r = Reader(move other)
+            r.byte()
+            r.str()
+            r.str()
+            r.str()
+            u32 count = r.number()
+            Writer answers
+            answers.byte(61)  // SSH_MSG_USERAUTH_INFO_RESPONSE
+            answers.number(count)
+            for (u32 i = 0; i < count; i++) {
+                answers.str(password)
+            }
+            sendPacket(answers.bytes)
+        }
+        ret false
+    }
+
+    // Logs a user in with a private key, whose public key the server has among those
+    // of the user, in its 'authorized_keys'. An exception when the server refuses it.
+    public void loginKey(string user, Key key) {
+        startLogin()
+        string algorithm = key.kind
+        if (key.kind == "ssh-rsa") {
+            algorithm = "rsa-sha2-512"
+            if (serverSigns.len() > 0 && !listed(serverSigns, "rsa-sha2-512") && listed(serverSigns, "rsa-sha2-256")) {
+                algorithm = "rsa-sha2-256"
+            }
+        }
+        Writer w
+        w.byte(50)  // SSH_MSG_USERAUTH_REQUEST
+        w.str(user)
+        w.str("ssh-connection")
+        w.str("publickey")
+        w.flag(true)
+        w.str(algorithm)
+        w.block(key.blob)
+        Writer signed
+        signed.block(sessionId)
+        signed.plain(w.bytes)
+        w.block(signWith(key, algorithm, signed.bytes))
+        sendPacket(w.bytes)
+        string ways
+        list<u8> other
+        if (loginAnswer(ref ways, ref other)) {
+            ret
+        }
+        if (other.len() > 0) {
+            throw Error(format("cannot log in to {} as {}: the server sent a message that is not of the login", peer, user))
+        }
+        throw Error(format("cannot log in to {} as {}: the server refused the key {}, and takes {}", peer, user,
+            key.publicKey().fingerprint(), ways))
+    }
+
+    // ---- Channels (RFC 4254) ----
+
+    void needLogin() const {
+        if (peer.len() == 0) {
+            throw Error("the connection of SSH is closed")
+        }
+        if (!loggedIn) {
+            throw Error(format("no user is logged in to {}: loginPassword or loginKey comes first", peer))
+        }
+    }
+
+    // The channel of a session, checked.
+    i64 channelOf(Session session) const {
+        if (session.id < 0 || session.id >= channels.len() || !channels[session.id].used) {
+            throw Error("the session of SSH is finished, or is not of this client")
+        }
+        ret session.id
+    }
+
+    // Reads one message of the server and puts what it brings in its channel.
+    void pump() {
+        Reader r = Reader(readMessage())
+        u8 kind = r.byte()
+        if (kind < 91 || kind > 100) {
+            ret  // not of a channel: nothing that a client waits for
+        }
+        i64 id = i64(r.number())
+        if (id >= channels.len() || !channels[id].used) {
+            ret
+        }
+        if (kind == 91) {  // SSH_MSG_CHANNEL_OPEN_CONFIRMATION
+            channels[id].remote = r.number()
+            channels[id].remoteWindow = i64(r.number())
+            channels[id].remotePacket = i64(r.number())
+            channels[id].reply = 1
+        } else if (kind == 92) {  // SSH_MSG_CHANNEL_OPEN_FAILURE
+            r.number()
+            channels[id].signal = r.str()
+            channels[id].reply = 2
+        } else if (kind == 93) {  // SSH_MSG_CHANNEL_WINDOW_ADJUST
+            channels[id].remoteWindow += i64(r.number())
+        } else if (kind == 94 || kind == 95) {  // SSH_MSG_CHANNEL_DATA and EXTENDED_DATA
+            bool errors = false
+            if (kind == 95) {
+                errors = r.number() == 1
+            }
+            list<u8> data = r.block()
+            channels[id].localWindow -= data.len()
+            if (kind == 95 && !errors) {
+                // Data of a kind that SSH does not define: left out.
+            } else if (errors) {
+                append(ref channels[id].errors, data)
+            } else {
+                append(ref channels[id].output, data)
+            }
+            if (channels[id].localWindow < windowSize / 2) {
+                Writer w
+                w.byte(93)
+                w.number(channels[id].remote)
+                w.number(u32(windowSize - channels[id].localWindow))
+                channels[id].localWindow = windowSize
+                sendPacket(w.bytes)
+            }
+        } else if (kind == 96) {  // SSH_MSG_CHANNEL_EOF
+            channels[id].ended = true
+        } else if (kind == 97) {  // SSH_MSG_CHANNEL_CLOSE
+            channels[id].ended = true
+            channels[id].closed = true
+            if (!channels[id].sentClose) {
+                channels[id].sentClose = true
+                Writer w
+                w.byte(97)
+                w.number(channels[id].remote)
+                sendPacket(w.bytes)
+            }
+        } else if (kind == 98) {  // SSH_MSG_CHANNEL_REQUEST: how the command ended
+            string name = r.str()
+            bool wants = r.flag()
+            if (name == "exit-status") {
+                channels[id].status = i32(r.number())
+            } else if (name == "exit-signal") {
+                channels[id].signal = r.str()
+            }
+            if (wants) {
+                Writer w
+                w.byte(100)
+                w.number(channels[id].remote)
+                sendPacket(w.bytes)
+            }
+        } else if (kind == 99) {  // SSH_MSG_CHANNEL_SUCCESS
+            channels[id].reply = 1
+        } else if (kind == 100) {  // SSH_MSG_CHANNEL_FAILURE
+            channels[id].reply = 2
+        }
+    }
+
+    // Opens a channel of the kind "session".
+    i64 openChannel() {
+        needLogin()
+        i64 id = -1
+        for (i64 i = 0; i < channels.len(); i++) {
+            if (!channels[i].used) {
+                id = i
+                break
+            }
+        }
+        if (id < 0) {
+            id = channels.len()
+            channels.add(Channel())
+        }
+        channels[id] = Channel()
+        channels[id].used = true
+        channels[id].localWindow = windowSize
+        Writer w
+        w.byte(90)  // SSH_MSG_CHANNEL_OPEN
+        w.str("session")
+        w.number(u32(id))
+        w.number(u32(windowSize))
+        w.number(u32(packetSize))
+        sendPacket(w.bytes)
+        for (channels[id].reply == 0) {
+            pump()
+        }
+        if (channels[id].reply != 1) {
+            string why = channels[id].signal
+            channels[id].used = false
+            throw Error(format("the server {} opened no channel: {}", peer, why))
+        }
+        ret id
+    }
+
+    // Asks something of a channel, with the fields of the request in `more`, and
+    // waits for the answer: whether the server granted it.
+    bool request(i64 id, string name, list<u8> more) {
+        Writer w
+        w.byte(98)  // SSH_MSG_CHANNEL_REQUEST
+        w.number(channels[id].remote)
+        w.str(name)
+        w.flag(true)
+        w.plain(more)
+        channels[id].reply = 0
+        sendPacket(w.bytes)
+        for (channels[id].reply == 0 && !channels[id].closed) {
+            pump()
+        }
+        ret channels[id].reply == 1
+    }
+
+    // Sends data to a channel, as much at a time as the server lets.
+    void sendData(i64 id, list<u8> data) {
+        i64 sent = 0
+        for (sent < data.len()) {
+            for (channels[id].remoteWindow == 0 && !channels[id].closed) {
+                pump()
+            }
+            if (channels[id].closed || channels[id].sentClose) {
+                throw Error(format("the server {} closed the session", peer))
+            }
+            i64 count = data.len() - sent
+            if (count > channels[id].remoteWindow) {
+                count = channels[id].remoteWindow
+            }
+            if (count > channels[id].remotePacket) {
+                count = channels[id].remotePacket
+            }
+            if (count > packetSize) {
+                count = packetSize
+            }
+            Writer w
+            w.byte(94)  // SSH_MSG_CHANNEL_DATA
+            w.number(channels[id].remote)
+            w.number(u32(count))
+            for (i64 i = 0; i < count; i++) {
+                w.bytes.add(data[sent + i])
+            }
+            sendPacket(w.bytes)
+            channels[id].remoteWindow -= count
+            sent += count
+        }
+    }
+
+    // Closes a channel and frees its place.
+    void closeChannel(i64 id) {
+        if (!channels[id].sentClose) {
+            channels[id].sentClose = true
+            Writer w
+            w.byte(97)  // SSH_MSG_CHANNEL_CLOSE
+            w.number(channels[id].remote)
+            sendPacket(w.bytes)
+        }
+        for (!channels[id].closed) {
+            pump()
+        }
+        channels[id] = Channel()
+    }
+
+    // ---- Commands and shells ----
+
+    // Starts a command on the server, as the shell of the user reads it, and gives
+    // its session: 'send' gives it input, 'receive' takes its output, 'finish' waits
+    // for its end. An exception when the server does not start it.
+    public Session start(string command) {
+        i64 id = openChannel()
+        Writer w
+        w.str(command)
+        if (!request(id, "exec", w.bytes)) {
+            closeChannel(id)
+            throw Error(format("the server {} did not start the command", peer))
+        }
+        Session session
+        session.id = id
+        ret session
+    }
+
+    // Opens a shell of the user on the server, in a terminal of the kind and of the
+    // size given, as "xterm" of 80 columns and 24 rows: what a person would type is
+    // sent with 'send', and what the terminal would show comes from 'receive'.
+    public Session shell(string terminal, i32 columns, i32 rows) {
+        i64 id = openChannel()
+        Writer w
+        w.str(terminal)
+        w.number(u32(columns))
+        w.number(u32(rows))
+        w.number(0)
+        w.number(0)
+        list<u8> modes = [0]  // no modes of the terminal: only their end
+        w.block(modes)
+        list<u8> none
+        if (!request(id, "pty-req", w.bytes) || !request(id, "shell", none)) {
+            closeChannel(id)
+            throw Error(format("the server {} opened no shell", peer))
+        }
+        Session session
+        session.id = id
+        ret session
+    }
+
+    // Sends bytes to the standard input of a session.
+    public void send(Session session, list<u8> data) {
+        sendData(channelOf(session), data)
+    }
+
+    // Sends a text to the standard input of a session.
+    public void sendText(Session session, string text) {
+        sendData(channelOf(session), text.bytes())
+    }
+
+    // Ends the standard input of a session: a command that reads it to its end, as
+    // 'cat' and 'sort', goes on from there.
+    public void closeInput(Session session) {
+        i64 id = channelOf(session)
+        if (channels[id].closed || channels[id].sentClose) {
+            ret
+        }
+        Writer w
+        w.byte(96)  // SSH_MSG_CHANNEL_EOF
+        w.number(channels[id].remote)
+        sendPacket(w.bytes)
+    }
+
+    // The next bytes that a session wrote on its standard output, waiting for some:
+    // an empty list when it will write no more.
+    public list<u8> receive(Session session) {
+        i64 id = channelOf(session)
+        for (channels[id].outputAt >= channels[id].output.len() && !channels[id].ended) {
+            pump()
+        }
+        list<u8> data = slice(channels[id].output, channels[id].outputAt, channels[id].output.len())
+        channels[id].output.clear()
+        channels[id].outputAt = 0
+        ret data
+    }
+
+    // What a session wrote on its standard error and was not taken yet, without
+    // waiting: often empty.
+    public list<u8> receiveErrors(Session session) {
+        i64 id = channelOf(session)
+        list<u8> data = move channels[id].errors
+        ret data
+    }
+
+    // Waits for the end of a session and gives its exit status, -1 when the server
+    // gave none; what was not read of its output is lost. The session is then
+    // finished: it cannot be used again.
+    public i32 finish(Session session) {
+        i64 id = channelOf(session)
+        for (!channels[id].closed) {
+            pump()
+        }
+        i32 status = channels[id].status
+        closeChannel(id)
+        ret status
+    }
+
+    // Runs a command on the server and waits for its end: its output, its errors and
+    // its exit status. The command is read by the shell of the user, as with
+    // 'ssh host command'. An exit status that is not 0 is not an exception.
+    public Result run(string command) {
+        list<u8> none
+        ret runWith(command, none)
+    }
+
+    // Runs a command as 'run', with `input` as its standard input.
+    public Result runWith(string command, list<u8> input) {
+        Session session = start(command)
+        i64 id = session.id
+        if (input.len() > 0) {
+            sendData(id, input)
+        }
+        closeInput(session)
+        for (!channels[id].closed) {
+            pump()
+        }
+        Result result
+        result.status = channels[id].status
+        result.signal = channels[id].signal
+        result.output = move channels[id].output
+        result.errors = move channels[id].errors
+        closeChannel(id)
+        ret result
+    }
+}
+
+// ---- Connecting ----
+
+// The first name of ours that the server has too.
+string pick(string ours, string theirs, string what) {
+    list<string> others = theirs.split(",")
+    for (string name in ours.split(",")) {
+        for (string other in others) {
+            if (name == other) {
+                ret name
+            }
+        }
+    }
+    throw Error(format("the server has no {} that this package has: it offers {}", what, theirs))
+}
+
+// Whether a name is in a list between commas.
+bool listed(string names, string name) {
+    for (string other in names.split(",")) {
+        if (other == name) {
+            ret true
+        }
+    }
+    ret false
+}
+
+// The initial vector of AES-GCM for the next packet: its last 8 bytes are a counter.
+list<u8> nextIv(list<u8> iv) {
+    list<u8> next = iv.copy()
+    for (i64 i = 11; i >= 4; i--) {
+        if (next[i] == 0xFF) {
+            next[i] = 0
+        } else {
+            next[i] += 1
+            break
+        }
+    }
+    ret next
+}
+
+// The algorithms with which a key of a kind signs.
+string algorithmsOf(string kind) {
+    if (kind == "ssh-rsa") {
+        ret "rsa-sha2-512,rsa-sha2-256"
+    }
+    ret kind
+}
+
+// Connects to a server of SSH, whose usual port is 22, and checks its key against
+// the file '.ssh/known_hosts' of the user, as the program 'ssh' does: a server that
+// is not in the file, or whose key is not the one written there, is an exception.
+// Then 'loginPassword' or 'loginKey' logs a user in. An exception also when the
+// server cannot be reached.
+public Client connect(string host, i32 port) {
+    Options options
+    ret connectWith(host, port, options)
+}
+
+// Connects to a server of SSH as 'connect', with the options given: which servers to
+// trust, where the file of the known servers is, how long to wait.
+public Client connectWith(string host, i32 port, Options options) {
+    Client c
+    string name = hostName(host, port)
+    list<HostLine> lines
+    bool pinned = options.fingerprint.len() > 0
+    if (!pinned && options.hosts != Hosts.Any) {
+        lines = readHosts(hostsFile(options))
+        // The kinds of key that the file has for this server come first, so that the
+        // server shows the key that is known.
+        string kinds
+        for (string kind in knownKinds(lines, name)) {
+            kinds += (kinds.len() > 0 ? "," : "") + algorithmsOf(kind)
+        }
+        for (string other in "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256".
+            split(",")) {
+            if (!listed(kinds, other)) {
+                kinds += (kinds.len() > 0 ? "," : "") + other
+            }
+        }
+        c.preferred = kinds
+    }
+    c.onlyCiphers = options.ciphers
+    c.onlyMacs = options.macs
+    c.link = net.connect(host, port)
+    c.link.timeout(options.timeout)
+    c.peer = format("{}:{}", host, port)
+    try {
+        c.ourVersion = "SSH-2.0-Cromo_0.1"
+        c.link.writeText(c.ourVersion + "\r\n")
+        c.serverVersion = c.readVersion()
+        list<u8> none
+        c.exchange(move none)
+        PublicKey key = c.hostKey()
+        if (pinned) {
+            if (key.fingerprint() != options.fingerprint) {
+                throw Error(format("the key of the server {} is {} and not the one expected, {}", c.peer, key.fingerprint(),
+                    options.fingerprint))
+            }
+        } else if (options.hosts != Hosts.Any) {
+            HostState state = lookup(lines, name, key)
+            if (state == HostState.Revoked) {
+                throw Error(format("the key of the server {}, {}, is revoked in {}", c.peer, key.fingerprint(),
+                    hostsFile(options)))
+            }
+            if (state == HostState.Changed) {
+                throw Error(format(
+                    "the key of the server {} has changed: it is {} {}, and {} has another one. Someone may be in the middle of the connection",
+                    c.peer, key.kind, key.fingerprint(), hostsFile(options)))
+            }
+            if (state == HostState.Unknown) {
+                if (options.hosts != Hosts.AddNew) {
+                    throw Error(format("the server {} is not known: its key, {} {}, is not in {}", c.peer, key.kind,
+                        key.fingerprint(), hostsFile(options)))
+                }
+                string file = hostsFile(options)
+                fs.createFolders(fs.parent(file))
+                string before = fs.exists(file) ? fs.readText(file) : ""
+                fs.appendText(file, (before.len() > 0 && !before.endsWith("\n") ? "\n" : "") + name + " " + key.text() + "\n")
+            }
+        }
+    } catch (Exception e) {
+        c.peer = ""  // nothing to tell the server when the client ends
+        throw
+    }
+    ret c
+}
+
+// ---- SFTP: the files of the server (version 3, the one of OpenSSH) ----
+
+const i64 sftpChunk = 32768  // the most bytes asked or sent in one request
+const i64 sftpBatch = 8      // how many requests are sent before their answers are read
+
+// What an answer of SFTP says about a file or a folder.
+void readAttributes(ref Reader r, ref Entry entry) {
+    u32 flags = r.number()
+    if (flags & 1 != 0) {
+        entry.size = i64(r.long())
+    }
+    if (flags & 2 != 0) {
+        entry.user = r.number()
+        entry.group = r.number()
+    }
+    if (flags & 4 != 0) {
+        entry.permissions = r.number()
+        entry.isFolder = entry.permissions & 0xF000 == 0x4000
+        entry.isLink = entry.permissions & 0xF000 == 0xA000
+    }
+    if (flags & 8 != 0) {
+        r.number()  // when it was read
+        entry.modified = i64(r.number())
+    }
+    if (flags & 0x80000000 != 0) {
+        i64 count = i64(r.number())
+        for (i64 i = 0; i < count; i++) {
+            r.block()
+            r.block()
+        }
+    }
+}
+
+// The last name of a path of the server.
+string lastName(string path) {
+    i64 end = path.len()
+    for (end > 1 && path[end - 1] == '/') {
+        end--
+    }
+    i64 slash = path.slice(0, end).findLast("/")
+    ret path.slice(slash + 1, end)
+}
+
+extend Client {
+    // The channel of SFTP, opened the first time that a file is asked for.
+    i64 sftp() {
+        if (sftpChannel >= 0 && channels[sftpChannel].used) {
+            ret sftpChannel
+        }
+        i64 id = openChannel()
+        Writer name
+        name.str("sftp")
+        if (!request(id, "subsystem", name.bytes)) {
+            closeChannel(id)
+            throw Error(format("the server {} has no SFTP", peer))
+        }
+        sftpChannel = id
+        sftpStash.clear()
+        Writer w
+        w.number(5)
+        w.byte(1)  // SSH_FXP_INIT
+        w.number(3)
+        sendData(id, w.bytes)
+        Reader r = Reader(sftpPacket())
+        if (r.byte() != 2) {  // SSH_FXP_VERSION
+            throw Error(format("the server {} did not start SFTP", peer))
+        }
+        r.number()
+        sftpRename = false
+        for (!r.done()) {
+            string extension = r.str()
+            r.str()
+            if (extension == "posix-rename@openssh.com") {
+                sftpRename = true
+            }
+        }
+        ret id
+    }
+
+    // Waits until the channel of SFTP has `count` bytes to read.
+    void sftpFill(i64 count) {
+        i64 id = sftpChannel
+        for (channels[id].output.len() - channels[id].outputAt < count) {
+            if (channels[id].ended) {
+                throw Error(format("the server {} closed SFTP", peer))
+            }
+            pump()
+        }
+    }
+
+    // The next packet of SFTP: its kind and what follows.
+    list<u8> sftpPacket() {
+        i64 id = sftpChannel
+        sftpFill(4)
+        i64 from = channels[id].outputAt
+        Reader head = Reader(slice(channels[id].output, from, from + 4))
+        i64 length = i64(head.number())
+        if (length < 1 || length > 16777216) {
+            throw Error(format("the server {} sent a packet of SFTP that cannot be", peer))
+        }
+        sftpFill(4 + length)
+        from = channels[id].outputAt
+        list<u8> packet = slice(channels[id].output, from + 4, from + 4 + length)
+        channels[id].outputAt = from + 4 + length
+        if (channels[id].outputAt == channels[id].output.len()) {
+            channels[id].output.clear()
+            channels[id].outputAt = 0
+        }
+        ret packet
+    }
+
+    // Sends a request of SFTP, and gives its number.
+    u32 sftpSend(u8 kind, list<u8> fields) {
+        i64 id = sftp()
+        u32 number = sftpNext
+        sftpNext = wrapAdd(sftpNext, 1)
+        Writer w
+        w.number(u32(5 + fields.len()))
+        w.byte(kind)
+        w.number(number)
+        w.plain(fields)
+        sendData(id, w.bytes)
+        ret number
+    }
+
+    // The answer to the request with a number: those of the other requests, which
+    // can come first, are kept for their turn.
+    list<u8> sftpAnswer(u32 number) {
+        for (i64 i = 0; i < sftpStash.len(); i++) {
+            if (answerNumber(sftpStash[i]) == number) {
+                ret sftpStash.remove(i)
+            }
+        }
+        for (true) {
+            list<u8> packet = sftpPacket()
+            if (packet.len() >= 5 && answerNumber(packet) == number) {
+                ret packet
+            }
+            sftpStash.add(move packet)
+        }
+        ret list<u8>()
+    }
+
+    u32 answerNumber(list<u8> packet) const {
+        ret u32(packet[1]) << 24 | u32(packet[2]) << 16 | u32(packet[3]) << 8 | u32(packet[4])
+    }
+
+    list<u8> sftpCall(u8 kind, list<u8> fields) {
+        ret sftpAnswer(sftpSend(kind, fields))
+    }
+
+    // Why the server refused: the exception of an answer that is a status.
+    void sftpFail(list<u8> answer, string action, string path) const {
+        Reader r = Reader(answer.copy())
+        if (r.byte() != 101) {  // SSH_FXP_STATUS
+            throw Error(format("cannot {} {} on {}: the server sent an answer of another kind", action, path, peer))
+        }
+        r.number()
+        u32 code = r.number()
+        string why = r.done() ? "" : r.str()
+        if (why.len() == 0) {
+            why = code == 1 ? "the file has ended" : code == 2 ? "there is no such file" : code == 3 ? "permission denied" :
+                code == 8 ? "the server does not have this operation" : format("the server says error {}", code)
+        }
+        throw Error(format("cannot {} {} on {}: {}", action, path, peer, why))
+    }
+
+    // The code of an answer that is a status, or -1 for an answer of another kind.
+    i64 statusOf(list<u8> answer) const {
+        if (answer[0] != 101 || answer.len() < 9) {
+            ret -1
+        }
+        ret i64(u32(answer[5]) << 24 | u32(answer[6]) << 16 | u32(answer[7]) << 8 | u32(answer[8]))
+    }
+
+    // A request whose answer says only whether it was done.
+    void sftpDo(u8 kind, list<u8> fields, string action, string path) {
+        list<u8> answer = sftpCall(kind, fields)
+        if (statusOf(answer) != 0) {
+            sftpFail(answer, action, path)
+        }
+    }
+
+    // A request whose answer is of the kind `wanted`: what follows its number.
+    Reader sftpGet(u8 kind, list<u8> fields, u8 wanted, string action, string path) {
+        list<u8> answer = sftpCall(kind, fields)
+        if (answer[0] != wanted) {
+            sftpFail(answer, action, path)
+        }
+        Reader r = Reader(move answer)
+        r.take(5)
+        ret r
+    }
+
+    list<u8> pathField(string path) const {
+        Writer w
+        w.str(path)
+        ret w.bytes
+    }
+
+    // The files and the folders of a folder of the server, sorted by name, without
+    // "." and "..". An exception when the folder is not there or cannot be read.
+    public list<Entry> listFolder(string path) {
+        Reader opened = sftpGet(11, pathField(path), 102, "list", path)  // SSH_FXP_OPENDIR
+        Writer handle
+        handle.block(opened.block())
+        list<Entry> entries
+        for (true) {
+            list<u8> answer = sftpCall(12, handle.bytes)  // SSH_FXP_READDIR
+            if (statusOf(answer) == 1) {
+                break
+            }
+            if (answer[0] != 104) {  // SSH_FXP_NAME
+                sftpDo(4, handle.bytes, "list", path)
+                sftpFail(answer, "list", path)
+            }
+            Reader r = Reader(move answer)
+            r.take(5)
+            i64 count = i64(r.number())
+            for (i64 i = 0; i < count; i++) {
+                Entry entry
+                entry.name = r.str()
+                r.block()  // the line of 'ls -l'
+                readAttributes(ref r, ref entry)
+                if (entry.name != "." && entry.name != "..") {
+                    entries.add(move entry)
+                }
+            }
+        }
+        sftpDo(4, handle.bytes, "list", path)  // SSH_FXP_CLOSE
+        sortBy(ref entries, [](Entry a, Entry b) bool { ret a.name < b.name })
+        ret entries
+    }
+
+    // What the server knows of a file or of a folder: its size, its kind, when it was
+    // changed. A symbolic link is followed. An exception when the path is not there.
+    public Entry info(string path) {
+        Reader r = sftpGet(17, pathField(path), 105, "look at", path)  // SSH_FXP_STAT
+        Entry entry
+        entry.name = lastName(path)
+        readAttributes(ref r, ref entry)
+        ret entry
+    }
+
+    // As 'info', but of a symbolic link itself, not of what it points to.
+    public Entry linkInfo(string path) {
+        Reader r = sftpGet(7, pathField(path), 105, "look at", path)  // SSH_FXP_LSTAT
+        Entry entry
+        entry.name = lastName(path)
+        readAttributes(ref r, ref entry)
+        ret entry
+    }
+
+    // Whether a path of the server is there, a file or a folder.
+    public bool exists(string path) {
+        list<u8> answer = sftpCall(17, pathField(path))
+        if (answer[0] == 105) {
+            ret true
+        }
+        if (statusOf(answer) != 2) {
+            sftpFail(answer, "look at", path)
+        }
+        ret false
+    }
+
+    // Whether a path of the server is a folder; false when it is not there.
+    public bool isFolder(string path) {
+        ret exists(path) && info(path).isFolder
+    }
+
+    // Opens a file of the server, as 'mode' says, with the cases of 'fs.Mode'. It is
+    // read with 'readAt', written with 'writeAt', and must be closed with 'closeFile'.
+    public RemoteFile openFile(string path, fs.Mode mode) {
+        Writer w
+        w.str(path)
+        if (mode == fs.Mode.Read) {
+            w.number(1)  // SSH_FXF_READ
+        } else if (mode == fs.Mode.Update) {
+            w.number(1 | 2)  // READ and WRITE
+        } else if (mode == fs.Mode.Create) {
+            w.number(1 | 2 | 8 | 16)  // READ, WRITE, CREAT and TRUNC
+        } else {
+            w.number(2 | 4 | 8)  // WRITE, APPEND and CREAT
+        }
+        w.number(0)                                        // no attributes
+        Reader r = sftpGet(3, w.bytes, 102, "open", path)  // SSH_FXP_OPEN
+        RemoteFile file
+        file.handle = r.block()
+        file.name = path
+        ret file
+    }
+
+    // Closes a file that 'openFile' gave.
+    public void closeFile(RemoteFile file) {
+        Writer w
+        w.block(file.handle)
+        sftpDo(4, w.bytes, "close", file.name)  // SSH_FXP_CLOSE
+    }
+
+    // Asks for some pieces of a file, one after the other from `position`, and gives
+    // their bytes in order; `ended` when the file has no more.
+    list<u8> readPieces(RemoteFile file, i64 position, i64 pieces, ref bool ended) {
+        list<u32> numbers
+        for (i64 i = 0; i < pieces; i++) {
+            Writer w
+            w.block(file.handle)
+            w.long(u64(position + i * sftpChunk))
+            w.number(u32(sftpChunk))
+            numbers.add(sftpSend(5, w.bytes))  // SSH_FXP_READ
+        }
+        list<u8> data
+        bool broken = false  // a piece came short: those after it are not where the data go on
+        for (i64 i = 0; i < pieces; i++) {
+            list<u8> answer = sftpAnswer(numbers[i])
+            if (broken || ended) {
+                continue
+            }
+            if (answer[0] == 103) {  // SSH_FXP_DATA
+                Reader r = Reader(move answer)
+                r.take(5)
+                list<u8> piece = r.block()
+                append(ref data, piece)
+                if (piece.len() < sftpChunk) {
+                    broken = true
+                }
+            } else if (statusOf(answer) == 1) {
+                ended = true
+            } else {
+                sftpFail(answer, "read", file.name)
+            }
+        }
+        ret data
+    }
+
+    // Up to `count` bytes of an open file from a position, from 0: fewer at the end
+    // of the file, none after it.
+    public list<u8> readAt(RemoteFile file, i64 position, i64 count) {
+        list<u8> data
+        bool ended = false
+        for (data.len() < count && !ended) {
+            i64 pieces = (count - data.len() + sftpChunk - 1) / sftpChunk
+            if (pieces > sftpBatch) {
+                pieces = sftpBatch
+            }
+            append(ref data, readPieces(file, position + data.len(), pieces, ref ended))
+        }
+        if (data.len() > count) {
+            data = slice(data, 0, count)
+        }
+        ret data
+    }
+
+    // Writes the bytes in an open file at a position, from 0.
+    public void writeAt(RemoteFile file, i64 position, list<u8> data) {
+        i64 sent = 0
+        for (sent < data.len()) {
+            list<u32> numbers
+            for (i64 i = 0; i < sftpBatch && sent < data.len(); i++) {
+                i64 count = data.len() - sent
+                if (count > sftpChunk) {
+                    count = sftpChunk
+                }
+                Writer w
+                w.block(file.handle)
+                w.long(u64(position + sent))
+                w.number(u32(count))
+                for (i64 k = 0; k < count; k++) {
+                    w.bytes.add(data[sent + k])
+                }
+                numbers.add(sftpSend(6, w.bytes))  // SSH_FXP_WRITE
+                sent += count
+            }
+            for (u32 number in numbers) {
+                list<u8> answer = sftpAnswer(number)
+                if (statusOf(answer) != 0) {
+                    sftpFail(answer, "write", file.name)
+                }
+            }
+        }
+    }
+
+    // All the bytes of a file of the server.
+    public list<u8> readBytes(string path) {
+        RemoteFile file = openFile(path, fs.Mode.Read)
+        list<u8> data
+        try {
+            bool ended = false
+            for (!ended) {
+                append(ref data, readPieces(file, data.len(), sftpBatch, ref ended))
+            }
+        } finally {
+            closeQuietly(file)
+        }
+        ret data
+    }
+
+    // A file of the server as text. An exception when it is not UTF-8.
+    public string readText(string path) {
+        ret string(readBytes(path))
+    }
+
+    // Writes a file of the server with these bytes, in place of what it had.
+    public void writeBytes(string path, list<u8> data) {
+        RemoteFile file = openFile(path, fs.Mode.Create)
+        try {
+            writeAt(file, 0, data)
+        } catch (Exception e) {
+            closeQuietly(file)
+            throw
+        }
+        closeFile(file)
+    }
+
+    // Writes a file of the server with this text.
+    public void writeText(string path, string text) {
+        writeBytes(path, text.bytes())
+    }
+
+    // Copies a file of the server to a file of this computer, a piece at a time: a
+    // file larger than the memory is fine.
+    public void download(string remote, string local) {
+        RemoteFile file = openFile(remote, fs.Mode.Read)
+        try {
+            fs.File out = fs.File(local, fs.Mode.Create)
+            i64 position = 0
+            bool ended = false
+            for (!ended) {
+                list<u8> data = readPieces(file, position, sftpBatch, ref ended)
+                out.write(data)
+                position += data.len()
+            }
+        } finally {
+            closeQuietly(file)
+        }
+    }
+
+    // Copies a file of this computer to a file of the server, a piece at a time, in
+    // place of what it had.
+    public void upload(string local, string remote) {
+        fs.File source = fs.File(local, fs.Mode.Read)
+        RemoteFile file = openFile(remote, fs.Mode.Create)
+        try {
+            i64 position = 0
+            for (true) {
+                list<u8> data = source.read(sftpChunk * sftpBatch)
+                if (data.len() == 0) {
+                    break
+                }
+                writeAt(file, position, data)
+                position += data.len()
+            }
+        } catch (Exception e) {
+            closeQuietly(file)
+            throw
+        }
+        closeFile(file)
+    }
+
+    // Closes a file after an error, which is the one to tell.
+    void closeQuietly(RemoteFile file) {
+        try {
+            closeFile(file)
+        } catch (Exception e) {
+            // The first error says more.
+        }
+    }
+
+    // Makes a folder on the server; the one that contains it must be there.
+    public void createFolder(string path) {
+        Writer w
+        w.str(path)
+        w.number(0)
+        sftpDo(14, w.bytes, "create the folder", path)  // SSH_FXP_MKDIR
+    }
+
+    // Removes a file, a symbolic link or an empty folder of the server.
+    public void remove(string path) {
+        if (linkInfo(path).isFolder) {
+            sftpDo(15, pathField(path), "remove", path)  // SSH_FXP_RMDIR
+        } else {
+            sftpDo(13, pathField(path), "remove", path)  // SSH_FXP_REMOVE
+        }
+    }
+
+    // Gives a file or a folder of the server another name, or another place. With a
+    // server of OpenSSH a file that has the new name is replaced, as 'mv' does; the
+    // other servers refuse.
+    public void rename(string from, string to) {
+        sftp()
+        Writer w
+        if (sftpRename) {
+            w.str("posix-rename@openssh.com")
+            w.str(from)
+            w.str(to)
+            sftpDo(200, w.bytes, "rename", from)  // SSH_FXP_EXTENDED
+        } else {
+            w.str(from)
+            w.str(to)
+            sftpDo(18, w.bytes, "rename", from)  // SSH_FXP_RENAME
+        }
+    }
+
+    // The whole path of a path of the server, without "." and "..": 'realPath(".")'
+    // is the folder where the user starts.
+    public string realPath(string path) {
+        Reader r = sftpGet(16, pathField(path), 104, "resolve", path)  // SSH_FXP_REALPATH
+        r.number()
+        ret r.str()
+    }
+
+    // Where a symbolic link of the server points.
+    public string readLink(string path) {
+        Reader r = sftpGet(19, pathField(path), 104, "read the link", path)  // SSH_FXP_READLINK
+        r.number()
+        ret r.str()
+    }
+
+    // Makes a symbolic link on the server, at `path`, that points to `target`.
+    public void createLink(string target, string path) {
+        Writer w
+        // OpenSSH takes the two paths in the other order than the draft of SFTP says.
+        if (serverVersion.contains("OpenSSH")) {
+            w.str(target)
+            w.str(path)
+        } else {
+            w.str(path)
+            w.str(target)
+        }
+        sftpDo(20, w.bytes, "create the link", path)  // SSH_FXP_SYMLINK
+    }
+
+    // Sets the permissions of a file or of a folder of the server, the nine bits of
+    // Unix: 0x1A4 is rw-r--r--, 644 in octal.
+    public void setPermissions(string path, u32 permissions) {
+        Writer w
+        w.str(path)
+        w.number(4)  // SSH_FILEXFER_ATTR_PERMISSIONS
+        w.number(permissions)
+        sftpDo(9, w.bytes, "set the permissions of", path)  // SSH_FXP_SETSTAT
+    }
+}
+
+// ---- The tables of Blowfish: the digits of pi after the point, in hex ----
+
+const u32[18] blowfishP = [
+    0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344, 0xA4093822, 0x299F31D0, 0x082EFA98, 0xEC4E6C89,
+    0x452821E6, 0x38D01377, 0xBE5466CF, 0x34E90C6C, 0xC0AC29B7, 0xC97C50DD, 0x3F84D5B5, 0xB5470917,
+    0x9216D5D9, 0x8979FB1B
+]
+
+const u32[1024] blowfishS = [
+    0xD1310BA6, 0x98DFB5AC, 0x2FFD72DB, 0xD01ADFB7, 0xB8E1AFED, 0x6A267E96, 0xBA7C9045, 0xF12C7F99,
+    0x24A19947, 0xB3916CF7, 0x0801F2E2, 0x858EFC16, 0x636920D8, 0x71574E69, 0xA458FEA3, 0xF4933D7E,
+    0x0D95748F, 0x728EB658, 0x718BCD58, 0x82154AEE, 0x7B54A41D, 0xC25A59B5, 0x9C30D539, 0x2AF26013,
+    0xC5D1B023, 0x286085F0, 0xCA417918, 0xB8DB38EF, 0x8E79DCB0, 0x603A180E, 0x6C9E0E8B, 0xB01E8A3E,
+    0xD71577C1, 0xBD314B27, 0x78AF2FDA, 0x55605C60, 0xE65525F3, 0xAA55AB94, 0x57489862, 0x63E81440,
+    0x55CA396A, 0x2AAB10B6, 0xB4CC5C34, 0x1141E8CE, 0xA15486AF, 0x7C72E993, 0xB3EE1411, 0x636FBC2A,
+    0x2BA9C55D, 0x741831F6, 0xCE5C3E16, 0x9B87931E, 0xAFD6BA33, 0x6C24CF5C, 0x7A325381, 0x28958677,
+    0x3B8F4898, 0x6B4BB9AF, 0xC4BFE81B, 0x66282193, 0x61D809CC, 0xFB21A991, 0x487CAC60, 0x5DEC8032,
+    0xEF845D5D, 0xE98575B1, 0xDC262302, 0xEB651B88, 0x23893E81, 0xD396ACC5, 0x0F6D6FF3, 0x83F44239,
+    0x2E0B4482, 0xA4842004, 0x69C8F04A, 0x9E1F9B5E, 0x21C66842, 0xF6E96C9A, 0x670C9C61, 0xABD388F0,
+    0x6A51A0D2, 0xD8542F68, 0x960FA728, 0xAB5133A3, 0x6EEF0B6C, 0x137A3BE4, 0xBA3BF050, 0x7EFB2A98,
+    0xA1F1651D, 0x39AF0176, 0x66CA593E, 0x82430E88, 0x8CEE8619, 0x456F9FB4, 0x7D84A5C3, 0x3B8B5EBE,
+    0xE06F75D8, 0x85C12073, 0x401A449F, 0x56C16AA6, 0x4ED3AA62, 0x363F7706, 0x1BFEDF72, 0x429B023D,
+    0x37D0D724, 0xD00A1248, 0xDB0FEAD3, 0x49F1C09B, 0x075372C9, 0x80991B7B, 0x25D479D8, 0xF6E8DEF7,
+    0xE3FE501A, 0xB6794C3B, 0x976CE0BD, 0x04C006BA, 0xC1A94FB6, 0x409F60C4, 0x5E5C9EC2, 0x196A2463,
+    0x68FB6FAF, 0x3E6C53B5, 0x1339B2EB, 0x3B52EC6F, 0x6DFC511F, 0x9B30952C, 0xCC814544, 0xAF5EBD09,
+    0xBEE3D004, 0xDE334AFD, 0x660F2807, 0x192E4BB3, 0xC0CBA857, 0x45C8740F, 0xD20B5F39, 0xB9D3FBDB,
+    0x5579C0BD, 0x1A60320A, 0xD6A100C6, 0x402C7279, 0x679F25FE, 0xFB1FA3CC, 0x8EA5E9F8, 0xDB3222F8,
+    0x3C7516DF, 0xFD616B15, 0x2F501EC8, 0xAD0552AB, 0x323DB5FA, 0xFD238760, 0x53317B48, 0x3E00DF82,
+    0x9E5C57BB, 0xCA6F8CA0, 0x1A87562E, 0xDF1769DB, 0xD542A8F6, 0x287EFFC3, 0xAC6732C6, 0x8C4F5573,
+    0x695B27B0, 0xBBCA58C8, 0xE1FFA35D, 0xB8F011A0, 0x10FA3D98, 0xFD2183B8, 0x4AFCB56C, 0x2DD1D35B,
+    0x9A53E479, 0xB6F84565, 0xD28E49BC, 0x4BFB9790, 0xE1DDF2DA, 0xA4CB7E33, 0x62FB1341, 0xCEE4C6E8,
+    0xEF20CADA, 0x36774C01, 0xD07E9EFE, 0x2BF11FB4, 0x95DBDA4D, 0xAE909198, 0xEAAD8E71, 0x6B93D5A0,
+    0xD08ED1D0, 0xAFC725E0, 0x8E3C5B2F, 0x8E7594B7, 0x8FF6E2FB, 0xF2122B64, 0x8888B812, 0x900DF01C,
+    0x4FAD5EA0, 0x688FC31C, 0xD1CFF191, 0xB3A8C1AD, 0x2F2F2218, 0xBE0E1777, 0xEA752DFE, 0x8B021FA1,
+    0xE5A0CC0F, 0xB56F74E8, 0x18ACF3D6, 0xCE89E299, 0xB4A84FE0, 0xFD13E0B7, 0x7CC43B81, 0xD2ADA8D9,
+    0x165FA266, 0x80957705, 0x93CC7314, 0x211A1477, 0xE6AD2065, 0x77B5FA86, 0xC75442F5, 0xFB9D35CF,
+    0xEBCDAF0C, 0x7B3E89A0, 0xD6411BD3, 0xAE1E7E49, 0x00250E2D, 0x2071B35E, 0x226800BB, 0x57B8E0AF,
+    0x2464369B, 0xF009B91E, 0x5563911D, 0x59DFA6AA, 0x78C14389, 0xD95A537F, 0x207D5BA2, 0x02E5B9C5,
+    0x83260376, 0x6295CFA9, 0x11C81968, 0x4E734A41, 0xB3472DCA, 0x7B14A94A, 0x1B510052, 0x9A532915,
+    0xD60F573F, 0xBC9BC6E4, 0x2B60A476, 0x81E67400, 0x08BA6FB5, 0x571BE91F, 0xF296EC6B, 0x2A0DD915,
+    0xB6636521, 0xE7B9F9B6, 0xFF34052E, 0xC5855664, 0x53B02D5D, 0xA99F8FA1, 0x08BA4799, 0x6E85076A,
+    0x4B7A70E9, 0xB5B32944, 0xDB75092E, 0xC4192623, 0xAD6EA6B0, 0x49A7DF7D, 0x9CEE60B8, 0x8FEDB266,
+    0xECAA8C71, 0x699A17FF, 0x5664526C, 0xC2B19EE1, 0x193602A5, 0x75094C29, 0xA0591340, 0xE4183A3E,
+    0x3F54989A, 0x5B429D65, 0x6B8FE4D6, 0x99F73FD6, 0xA1D29C07, 0xEFE830F5, 0x4D2D38E6, 0xF0255DC1,
+    0x4CDD2086, 0x8470EB26, 0x6382E9C6, 0x021ECC5E, 0x09686B3F, 0x3EBAEFC9, 0x3C971814, 0x6B6A70A1,
+    0x687F3584, 0x52A0E286, 0xB79C5305, 0xAA500737, 0x3E07841C, 0x7FDEAE5C, 0x8E7D44EC, 0x5716F2B8,
+    0xB03ADA37, 0xF0500C0D, 0xF01C1F04, 0x0200B3FF, 0xAE0CF51A, 0x3CB574B2, 0x25837A58, 0xDC0921BD,
+    0xD19113F9, 0x7CA92FF6, 0x94324773, 0x22F54701, 0x3AE5E581, 0x37C2DADC, 0xC8B57634, 0x9AF3DDA7,
+    0xA9446146, 0x0FD0030E, 0xECC8C73E, 0xA4751E41, 0xE238CD99, 0x3BEA0E2F, 0x3280BBA1, 0x183EB331,
+    0x4E548B38, 0x4F6DB908, 0x6F420D03, 0xF60A04BF, 0x2CB81290, 0x24977C79, 0x5679B072, 0xBCAF89AF,
+    0xDE9A771F, 0xD9930810, 0xB38BAE12, 0xDCCF3F2E, 0x5512721F, 0x2E6B7124, 0x501ADDE6, 0x9F84CD87,
+    0x7A584718, 0x7408DA17, 0xBC9F9ABC, 0xE94B7D8C, 0xEC7AEC3A, 0xDB851DFA, 0x63094366, 0xC464C3D2,
+    0xEF1C1847, 0x3215D908, 0xDD433B37, 0x24C2BA16, 0x12A14D43, 0x2A65C451, 0x50940002, 0x133AE4DD,
+    0x71DFF89E, 0x10314E55, 0x81AC77D6, 0x5F11199B, 0x043556F1, 0xD7A3C76B, 0x3C11183B, 0x5924A509,
+    0xF28FE6ED, 0x97F1FBFA, 0x9EBABF2C, 0x1E153C6E, 0x86E34570, 0xEAE96FB1, 0x860E5E0A, 0x5A3E2AB3,
+    0x771FE71C, 0x4E3D06FA, 0x2965DCB9, 0x99E71D0F, 0x803E89D6, 0x5266C825, 0x2E4CC978, 0x9C10B36A,
+    0xC6150EBA, 0x94E2EA78, 0xA5FC3C53, 0x1E0A2DF4, 0xF2F74EA7, 0x361D2B3D, 0x1939260F, 0x19C27960,
+    0x5223A708, 0xF71312B6, 0xEBADFE6E, 0xEAC31F66, 0xE3BC4595, 0xA67BC883, 0xB17F37D1, 0x018CFF28,
+    0xC332DDEF, 0xBE6C5AA5, 0x65582185, 0x68AB9802, 0xEECEA50F, 0xDB2F953B, 0x2AEF7DAD, 0x5B6E2F84,
+    0x1521B628, 0x29076170, 0xECDD4775, 0x619F1510, 0x13CCA830, 0xEB61BD96, 0x0334FE1E, 0xAA0363CF,
+    0xB5735C90, 0x4C70A239, 0xD59E9E0B, 0xCBAADE14, 0xEECC86BC, 0x60622CA7, 0x9CAB5CAB, 0xB2F3846E,
+    0x648B1EAF, 0x19BDF0CA, 0xA02369B9, 0x655ABB50, 0x40685A32, 0x3C2AB4B3, 0x319EE9D5, 0xC021B8F7,
+    0x9B540B19, 0x875FA099, 0x95F7997E, 0x623D7DA8, 0xF837889A, 0x97E32D77, 0x11ED935F, 0x16681281,
+    0x0E358829, 0xC7E61FD6, 0x96DEDFA1, 0x7858BA99, 0x57F584A5, 0x1B227263, 0x9B83C3FF, 0x1AC24696,
+    0xCDB30AEB, 0x532E3054, 0x8FD948E4, 0x6DBC3128, 0x58EBF2EF, 0x34C6FFEA, 0xFE28ED61, 0xEE7C3C73,
+    0x5D4A14D9, 0xE864B7E3, 0x42105D14, 0x203E13E0, 0x45EEE2B6, 0xA3AAABEA, 0xDB6C4F15, 0xFACB4FD0,
+    0xC742F442, 0xEF6ABBB5, 0x654F3B1D, 0x41CD2105, 0xD81E799E, 0x86854DC7, 0xE44B476A, 0x3D816250,
+    0xCF62A1F2, 0x5B8D2646, 0xFC8883A0, 0xC1C7B6A3, 0x7F1524C3, 0x69CB7492, 0x47848A0B, 0x5692B285,
+    0x095BBF00, 0xAD19489D, 0x1462B174, 0x23820E00, 0x58428D2A, 0x0C55F5EA, 0x1DADF43E, 0x233F7061,
+    0x3372F092, 0x8D937E41, 0xD65FECF1, 0x6C223BDB, 0x7CDE3759, 0xCBEE7460, 0x4085F2A7, 0xCE77326E,
+    0xA6078084, 0x19F8509E, 0xE8EFD855, 0x61D99735, 0xA969A7AA, 0xC50C06C2, 0x5A04ABFC, 0x800BCADC,
+    0x9E447A2E, 0xC3453484, 0xFDD56705, 0x0E1E9EC9, 0xDB73DBD3, 0x105588CD, 0x675FDA79, 0xE3674340,
+    0xC5C43465, 0x713E38D8, 0x3D28F89E, 0xF16DFF20, 0x153E21E7, 0x8FB03D4A, 0xE6E39F2B, 0xDB83ADF7,
+    0xE93D5A68, 0x948140F7, 0xF64C261C, 0x94692934, 0x411520F7, 0x7602D4F7, 0xBCF46B2E, 0xD4A20068,
+    0xD4082471, 0x3320F46A, 0x43B7D4B7, 0x500061AF, 0x1E39F62E, 0x97244546, 0x14214F74, 0xBF8B8840,
+    0x4D95FC1D, 0x96B591AF, 0x70F4DDD3, 0x66A02F45, 0xBFBC09EC, 0x03BD9785, 0x7FAC6DD0, 0x31CB8504,
+    0x96EB27B3, 0x55FD3941, 0xDA2547E6, 0xABCA0A9A, 0x28507825, 0x530429F4, 0x0A2C86DA, 0xE9B66DFB,
+    0x68DC1462, 0xD7486900, 0x680EC0A4, 0x27A18DEE, 0x4F3FFEA2, 0xE887AD8C, 0xB58CE006, 0x7AF4D6B6,
+    0xAACE1E7C, 0xD3375FEC, 0xCE78A399, 0x406B2A42, 0x20FE9E35, 0xD9F385B9, 0xEE39D7AB, 0x3B124E8B,
+    0x1DC9FAF7, 0x4B6D1856, 0x26A36631, 0xEAE397B2, 0x3A6EFA74, 0xDD5B4332, 0x6841E7F7, 0xCA7820FB,
+    0xFB0AF54E, 0xD8FEB397, 0x454056AC, 0xBA489527, 0x55533A3A, 0x20838D87, 0xFE6BA9B7, 0xD096954B,
+    0x55A867BC, 0xA1159A58, 0xCCA92963, 0x99E1DB33, 0xA62A4A56, 0x3F3125F9, 0x5EF47E1C, 0x9029317C,
+    0xFDF8E802, 0x04272F70, 0x80BB155C, 0x05282CE3, 0x95C11548, 0xE4C66D22, 0x48C1133F, 0xC70F86DC,
+    0x07F9C9EE, 0x41041F0F, 0x404779A4, 0x5D886E17, 0x325F51EB, 0xD59BC0D1, 0xF2BCC18F, 0x41113564,
+    0x257B7834, 0x602A9C60, 0xDFF8E8A3, 0x1F636C1B, 0x0E12B4C2, 0x02E1329E, 0xAF664FD1, 0xCAD18115,
+    0x6B2395E0, 0x333E92E1, 0x3B240B62, 0xEEBEB922, 0x85B2A20E, 0xE6BA0D99, 0xDE720C8C, 0x2DA2F728,
+    0xD0127845, 0x95B794FD, 0x647D0862, 0xE7CCF5F0, 0x5449A36F, 0x877D48FA, 0xC39DFD27, 0xF33E8D1E,
+    0x0A476341, 0x992EFF74, 0x3A6F6EAB, 0xF4F8FD37, 0xA812DC60, 0xA1EBDDF8, 0x991BE14C, 0xDB6E6B0D,
+    0xC67B5510, 0x6D672C37, 0x2765D43B, 0xDCD0E804, 0xF1290DC7, 0xCC00FFA3, 0xB5390F92, 0x690FED0B,
+    0x667B9FFB, 0xCEDB7D9C, 0xA091CF0B, 0xD9155EA3, 0xBB132F88, 0x515BAD24, 0x7B9479BF, 0x763BD6EB,
+    0x37392EB3, 0xCC115979, 0x8026E297, 0xF42E312D, 0x6842ADA7, 0xC66A2B3B, 0x12754CCC, 0x782EF11C,
+    0x6A124237, 0xB79251E7, 0x06A1BBE6, 0x4BFB6350, 0x1A6B1018, 0x11CAEDFA, 0x3D25BDD8, 0xE2E1C3C9,
+    0x44421659, 0x0A121386, 0xD90CEC6E, 0xD5ABEA2A, 0x64AF674E, 0xDA86A85F, 0xBEBFE988, 0x64E4C3FE,
+    0x9DBC8057, 0xF0F7C086, 0x60787BF8, 0x6003604D, 0xD1FD8346, 0xF6381FB0, 0x7745AE04, 0xD736FCCC,
+    0x83426B33, 0xF01EAB71, 0xB0804187, 0x3C005E5F, 0x77A057BE, 0xBDE8AE24, 0x55464299, 0xBF582E61,
+    0x4E58F48F, 0xF2DDFDA2, 0xF474EF38, 0x8789BDC2, 0x5366F9C3, 0xC8B38E74, 0xB475F255, 0x46FCD9B9,
+    0x7AEB2661, 0x8B1DDF84, 0x846A0E79, 0x915F95E2, 0x466E598E, 0x20B45770, 0x8CD55591, 0xC902DE4C,
+    0xB90BACE1, 0xBB8205D0, 0x11A86248, 0x7574A99E, 0xB77F19B6, 0xE0A9DC09, 0x662D09A1, 0xC4324633,
+    0xE85A1F02, 0x09F0BE8C, 0x4A99A025, 0x1D6EFE10, 0x1AB93D1D, 0x0BA5A4DF, 0xA186F20F, 0x2868F169,
+    0xDCB7DA83, 0x573906FE, 0xA1E2CE9B, 0x4FCD7F52, 0x50115E01, 0xA70683FA, 0xA002B5C4, 0x0DE6D027,
+    0x9AF88C27, 0x773F8641, 0xC3604C06, 0x61A806B5, 0xF0177A28, 0xC0F586E0, 0x006058AA, 0x30DC7D62,
+    0x11E69ED7, 0x2338EA63, 0x53C2DD94, 0xC2C21634, 0xBBCBEE56, 0x90BCB6DE, 0xEBFC7DA1, 0xCE591D76,
+    0x6F05E409, 0x4B7C0188, 0x39720A3D, 0x7C927C24, 0x86E3725F, 0x724D9DB9, 0x1AC15BB4, 0xD39EB8FC,
+    0xED545578, 0x08FCA5B5, 0xD83D7CD3, 0x4DAD0FC4, 0x1E50EF5E, 0xB161E6F8, 0xA28514D9, 0x6C51133C,
+    0x6FD5C7E7, 0x56E14EC4, 0x362ABFCE, 0xDDC6C837, 0xD79A3234, 0x92638212, 0x670EFA8E, 0x406000E0,
+    0x3A39CE37, 0xD3FAF5CF, 0xABC27737, 0x5AC52D1B, 0x5CB0679E, 0x4FA33742, 0xD3822740, 0x99BC9BBE,
+    0xD5118E9D, 0xBF0F7315, 0xD62D1C7E, 0xC700C47B, 0xB78C1B6B, 0x21A19045, 0xB26EB1BE, 0x6A366EB4,
+    0x5748AB2F, 0xBC946E79, 0xC6A376D2, 0x6549C2C8, 0x530FF8EE, 0x468DDE7D, 0xD5730A1D, 0x4CD04DC6,
+    0x2939BBDB, 0xA9BA4650, 0xAC9526E8, 0xBE5EE304, 0xA1FAD5F0, 0x6A2D519A, 0x63EF8CE2, 0x9A86EE22,
+    0xC089C2B8, 0x43242EF6, 0xA51E03AA, 0x9CF2D0A4, 0x83C061BA, 0x9BE96A4D, 0x8FE51550, 0xBA645BD6,
+    0x2826A2F9, 0xA73A3AE1, 0x4BA99586, 0xEF5562E9, 0xC72FEFD3, 0xF752F7DA, 0x3F046F69, 0x77FA0A59,
+    0x80E4A915, 0x87B08601, 0x9B09E6AD, 0x3B3EE593, 0xE990FD5A, 0x9E34D797, 0x2CF0B7D9, 0x022B8B51,
+    0x96D5AC3A, 0x017DA67D, 0xD1CF3ED6, 0x7C7D2D28, 0x1F9F25CF, 0xADF2B89B, 0x5AD6B472, 0x5A88F54C,
+    0xE029AC71, 0xE019A5E6, 0x47B0ACFD, 0xED93FA9B, 0xE8D3C48D, 0x283B57CC, 0xF8D56629, 0x79132E28,
+    0x785F0191, 0xED756055, 0xF7960E44, 0xE3D35E8C, 0x15056DD4, 0x88F46DBA, 0x03A16125, 0x0564F0BD,
+    0xC3EB9E15, 0x3C9057A2, 0x97271AEC, 0xA93A072A, 0x1B3F6D9B, 0x1E6321F5, 0xF59C66FB, 0x26DCF319,
+    0x7533D928, 0xB155FDF5, 0x03563482, 0x8ABA3CBB, 0x28517711, 0xC20AD9F8, 0xABCC5167, 0xCCAD925F,
+    0x4DE81751, 0x3830DC8E, 0x379D5862, 0x9320F991, 0xEA7A90C2, 0xFB3E7BCE, 0x5121CE64, 0x774FBE32,
+    0xA8B6E37E, 0xC3293D46, 0x48DE5369, 0x6413E680, 0xA2AE0810, 0xDD6DB224, 0x69852DFD, 0x09072166,
+    0xB39A460A, 0x6445C0DD, 0x586CDECF, 0x1C20C8AE, 0x5BBEF7DD, 0x1B588D40, 0xCCD2017F, 0x6BB4E3BB,
+    0xDDA26A7E, 0x3A59FF45, 0x3E350A44, 0xBCB4CDD5, 0x72EACEA8, 0xFA6484BB, 0x8D6612AE, 0xBF3C6F47,
+    0xD29BE463, 0x542F5D9E, 0xAEC2771B, 0xF64E6370, 0x740E0D8D, 0xE75B1357, 0xF8721671, 0xAF537D5D,
+    0x4040CB08, 0x4EB4E2CC, 0x34D2466A, 0x0115AF84, 0xE1B00428, 0x95983A1D, 0x06B89FB4, 0xCE6EA048,
+    0x6F3F3B82, 0x3520AB82, 0x011A1D4B, 0x277227F8, 0x611560B1, 0xE7933FDC, 0xBB3A792B, 0x344525BD,
+    0xA08839E1, 0x51CE794B, 0x2F32C9B7, 0xA01FBAC9, 0xE01CC87E, 0xBCC7D1F6, 0xCF0111C3, 0xA1E8AAC7,
+    0x1A908749, 0xD44FBD9A, 0xD0DADECB, 0xD50ADA38, 0x0339C32A, 0xC6913667, 0x8DF9317C, 0xE0B12B4F,
+    0xF79E59B7, 0x43F5BB3A, 0xF2D519FF, 0x27D9459C, 0xBF97222C, 0x15E6FC2A, 0x0F91FC71, 0x9B941525,
+    0xFAE59361, 0xCEB69CEB, 0xC2A86459, 0x12BAA8D1, 0xB6C1075E, 0xE3056A0C, 0x10D25065, 0xCB03A442,
+    0xE0EC6E0E, 0x1698DB3B, 0x4C98A0BE, 0x3278E964, 0x9F1F9532, 0xE0D392DF, 0xD3A0342B, 0x8971F21E,
+    0x1B0A7441, 0x4BA3348C, 0xC5BE7120, 0xC37632D8, 0xDF359F8D, 0x9B992F2E, 0xE60B6F47, 0x0FE3F11D,
+    0xE54CDA54, 0x1EDAD891, 0xCE6279CF, 0xCD3E7E6F, 0x1618B166, 0xFD2C1D05, 0x848FD2C5, 0xF6FB2299,
+    0xF523F357, 0xA6327623, 0x93A83531, 0x56CCCD02, 0xACF08162, 0x5A75EBB5, 0x6E163697, 0x88D273CC,
+    0xDE966292, 0x81B949D0, 0x4C50901B, 0x71C65614, 0xE6C6C7BD, 0x327A140A, 0x45E1D006, 0xC3F27B9A,
+    0xC9AA53FD, 0x62A80F00, 0xBB25BFE2, 0x35BDD2F6, 0x71126905, 0xB2040222, 0xB6CBCF7C, 0xCD769C2B,
+    0x53113EC0, 0x1640E3D3, 0x38ABBD60, 0x2547ADF0, 0xBA38209C, 0xF746CE76, 0x77AFA1C5, 0x20756060,
+    0x85CBFE4E, 0x8AE88DD8, 0x7AAAF9B0, 0x4CF9AA7E, 0x1948C25C, 0x02FB8A8C, 0x01C36AE4, 0xD6EBE1F9,
+    0x90D4F869, 0xA65CDEA0, 0x3F09252D, 0xC208E69F, 0xB74E6132, 0xCE77E25B, 0x578FDFE3, 0x3AC372E6
+]
