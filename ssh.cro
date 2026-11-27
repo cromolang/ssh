@@ -680,7 +680,10 @@ public Key readKey(string path, string passphrase) {
 public enum Hosts {
     Known   // only the servers of the file 'known_hosts', with the key written there
     AddNew  // also a server that is not in the file, whose key is added to it
-    Any     // every server, without looking at its key: for tests only
+    // Every server, without looking at its key, as 'ssh -o StrictHostKeyChecking=no':
+    // for the devices of a network of one's own, whose keys nobody has written
+    // down. Who is in the middle of the connection can then pass for the server.
+    Any
 }
 
 // What 'connectWith' can change.
@@ -688,9 +691,12 @@ public struct Options {
     public Hosts hosts         // which servers to trust: 'Hosts.Known' when not given
     public string knownHosts   // the file of the known servers; when empty, '.ssh/known_hosts' in the folder of the user
     public string fingerprint  // when not empty, the server must have this key, as "SHA256:...", and no file is read
-    public i64 timeout = -1    // how long to wait for the server each time, in milliseconds; -1 as long as it takes
-    string ciphers             // for the tests: the ciphers to offer, in place of all
-    string macs                // and the HMACs
+    // How long to wait for the server, in milliseconds: to take the connection, and
+    // then for each of its answers. -1, as when not given, waits as long as it takes:
+    // a device that is off then holds the program for as long as the system does.
+    public i64 timeout = -1
+    string ciphers  // for the tests: the ciphers to offer, in place of all
+    string macs     // and the HMACs
 }
 
 // A line of known_hosts.
@@ -2007,6 +2013,13 @@ public Client connect(string host, i32 port) {
 
 // Connects to a server of SSH as 'connect', with the options given: which servers to
 // trust, where the file of the known servers is, how long to wait.
+//
+// '''
+// ssh.Options options
+// options.hosts = ssh.Hosts.Any     // a device whose key is not in known_hosts
+// options.timeout = 5000            // and that may be off
+// ssh.Client device = ssh.connectWith("192.168.5.63", 22, options)
+// '''
 public Client connectWith(string host, i32 port, Options options) {
     Client c
     string name = hostName(host, port)
@@ -2030,7 +2043,7 @@ public Client connectWith(string host, i32 port, Options options) {
     }
     c.onlyCiphers = options.ciphers
     c.onlyMacs = options.macs
-    c.link = net.connect(host, port)
+    c.link = net.connectTimeout(host, port, options.timeout)
     c.link.timeout(options.timeout)
     c.peer = format("{}:{}", host, port)
     try {
@@ -2058,8 +2071,9 @@ public Client connectWith(string host, i32 port, Options options) {
             }
             if (state == HostState.Unknown) {
                 if (options.hosts != Hosts.AddNew) {
-                    throw Error(format("the server {} is not known: its key, {} {}, is not in {}", c.peer, key.kind,
-                        key.fingerprint(), hostsFile(options)))
+                    throw Error(format("the server {} is not known: its key, {} {}, is not in {}", c.peer, key.kind, key.fingerprint(),
+                        hostsFile(options)) + ". With connectWith, ssh.Hosts.AddNew in the options adds it to the file, the fingerprint asks " +
+                        "for this key, and ssh.Hosts.Any trusts every server")
                 }
                 string file = hostsFile(options)
                 fs.createFolders(fs.parent(file))

@@ -29,10 +29,10 @@ i32 main() {
 
 - `ssh.connect(host, port)` gives a `Client`, a connection to the server. It checks the key of the server against the file `.ssh/known_hosts` of the user, as the program `ssh` does: a server that is not in the file, or whose key is not the one written there, is an `Error` that says the fingerprint of the key.
 - `ssh.connectWith(host, port, options)` takes an `ssh.Options`:
-  - `hosts`: `ssh.Hosts.Known`, the default; `ssh.Hosts.AddNew`, which also takes a server that is not in the file and adds its key to it; `ssh.Hosts.Any`, which trusts every server, for tests only.
+  - `hosts`: `ssh.Hosts.Known`, the default; `ssh.Hosts.AddNew`, which also takes a server that is not in the file and adds its key to it; `ssh.Hosts.Any`, which trusts every server without looking at its key, as `ssh -o StrictHostKeyChecking=no`: for the devices of a network of one's own, where who is in the middle could pass for the server.
   - `knownHosts`: another file of known servers.
   - `fingerprint`: the key that the server must have, as `"SHA256:..."`; no file is read.
-  - `timeout`: how long to wait for the server each time, in milliseconds.
+  - `timeout`: how long to wait for the server, in milliseconds, to take the connection and then for each of its answers; without it, as long as it takes.
 - `client.hostKey()` is the key of the server, with its `kind` and its `fingerprint()`; `client.banner()` what the server showed before the login.
 - `client.close()` closes the connection; the end of the client does it too.
 
@@ -88,6 +88,7 @@ Only the algorithms of today: no RSA with SHA-1, no CBC, no Diffie-Hellman on sm
 
 | This package | Cromo |
 |---|---|
+| v0.2.0 | 0.99.0 or later |
 | v0.1.0 | 0.98.2 or later |
 
 ## Developing it
